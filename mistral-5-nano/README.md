@@ -99,7 +99,7 @@ Not always, with or without the patches: the engine adds up the experts of a tok
 - One request at a time; others wait in a queue.
 - `min_p 0` is slow (about 25 tokens per second), because then the whole row of 262,144 values goes to the processor for every token. Any `min_p` above 0 avoids that.
 - All results are from one machine under Linux, built with CUDA 13.1 for RTX 30 cards (sm_86). Other card counts and generations are not covered.
-- We haven't tested it on Mac, Intel or AMD GPUs yet, but we plan to. So far the engine's core has only been compiled for AMD (ROCm 7.2.4, gfx1030), not run.
+- We haven't tested it on Mac, Intel or AMD GPUs yet, but we plan to test on AMD in due time. So far the engine's core has only been compiled for AMD (ROCm 7.2.4, gfx1030), not run.
 - Not tried: images, `--kv q8_0` together with `--draft-line`, experts in main memory together with `--draft-line` (it switches itself off then).
 
 MIT licence, the same as Strata (see `LICENSE`).
