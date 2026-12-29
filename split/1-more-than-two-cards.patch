@@ -1,0 +1,623 @@
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+index 72c7d87..991607d 100644
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -1403,6 +1403,7 @@ struct GlimmerEngine::Impl {
+ 
+     GlimmerEngineOptions options;
+     GlimmerRuntimeFlags flags;
++    static constexpr int kMaxGpus = GlimmerModelData::kMaxGpus;
+     GlimmerModelData model;
+     EngineRuntimeInfo rt_info;
+ 
+@@ -1511,7 +1512,7 @@ struct GlimmerEngine::Impl {
+     PinnedBuf<int32_t> h_tok_ids;
+     bool h_tok_busy = false;
+ 
+-    DeviceWorkspace ws[2];
++    DeviceWorkspace ws[kMaxGpus];
+     PinnedBuf<float> h_emb;
+     PinnedBuf<float> h_batch_logits;
+     size_t h_batch_logits_cap = 0;
+@@ -1548,14 +1549,26 @@ struct GlimmerEngine::Impl {
+     int64_t draft_kv_valid_from = 0;
+ 
+     // Dual-GPU synchronization & staging
+-    PinnedBuf<float> h_stage_res;
++    // A host buffer between two cards: the source fills it (ev_out), the target empties it (ev_in).  One per card boundary and
++    // one per card with a tap layer.
++    struct StageXfer {
++        PinnedBuf<float> h;
++        CudaEventGuard ev_out;
++        CudaEventGuard ev_in;
++        bool pending = false;
++        void create(int src, int dst, size_t floats) {
++            h.alloc(floats);
++            ev_out.create(src, cudaEventDisableTiming);
++            ev_in.create(dst, cudaEventDisableTiming);
++        }
++        void reset() { ev_out.reset(); ev_in.reset(); h.reset(); pending = false; }
++    };
++    StageXfer hop[kMaxGpus];
++    StageXfer tapx[kMaxGpus];
+     bool p2p_ok = false;
+-    CudaEventGuard ev_tap[2];
++    CudaEventGuard ev_tap[kMaxGpus];
+     CudaEventGuard ev_tap_done;
+     CudaEventGuard ev_draft_out;
+-    CudaEventGuard ev_stage_h2d[2];
+-    int stage_h2d_dev = -1;
+-    bool stage_h2d_pending = false;
+ 
+     // CUDA Graphs: solo per-width W in {1, 2, 4, 8, 16, 32, 64}, draft, and batched decode B in {1, 2, 4, 8, 16, 32, 64}
+     // State: 0 = cold (eager warmup to populate cuBLASLt caches), 1 = warm (capture+launch), 2 = captured/attempted.
+@@ -1827,8 +1840,8 @@ struct GlimmerEngine::Impl {
+           prof_ops(opts.profile_ops || flags.profile_ops),
+           prof_rounds(opts.profile_rounds || flags.profile) {
+ 
+-        if (opts.gpus != 1 && opts.gpus != 2) {
+-            throw std::runtime_error("strata-glimmer supports --gpus 1 or 2");
++        if (opts.gpus < 1 || opts.gpus > kMaxGpus) {
++            throw std::runtime_error("strata-glimmer supports --gpus 1 to 8");
+         }
+         if (parallel_slots > 1 && opts.gpus > 1) {
+             throw std::runtime_error("Multi-request continuous batching (--parallel > 1) requires --gpus 1");
+@@ -1950,7 +1963,8 @@ struct GlimmerEngine::Impl {
+         } else if (flags.prefill_chunk > 0) {
+             kMaxChunk = std::clamp(flags.prefill_chunk, 64, 8192);
+         } else {
+-            const uint64_t total_usable = plan.usable_vram_bytes[0] + plan.usable_vram_bytes[1];
++            uint64_t total_usable = 0;
++            for (uint64_t u : plan.usable_vram_bytes) total_usable += u;
+             const bool tight_vram = (!preq.is_uma && total_usable <= 13ull * kGiB);
+             const int min_auto_chunk = (parallel_slots > 1 && parallel_slots < 16 && !tight_vram) ? 256 : 64;
+             kMaxChunk = std::clamp(plan.prefill_chunk, min_auto_chunk, 4096);
+@@ -2014,6 +2028,17 @@ struct GlimmerEngine::Impl {
+         const int split_override = (opts.split_layer > 0)
+                                        ? opts.split_layer
+                                        : ((opts.gpus == 2) ? plan.split_layer : 0);
++        if (!opts.layer_counts.empty()) {
++            if (static_cast<int>(opts.layer_counts.size()) != opts.gpus) {
++                throw std::runtime_error("--layer-split needs one layer count per card");
++            }
++            for (int d = 0; d < opts.gpus; ++d) {
++                load_opts.layer_dev.insert(load_opts.layer_dev.end(),
++                                           static_cast<size_t>(std::max(0, opts.layer_counts[static_cast<size_t>(d)])), d);
++            }
++        } else if (opts.gpus > 2) {
++            load_opts.layer_dev.assign(plan.layer_dev.begin(), plan.layer_dev.end());
++        }
+ 
+         // 3. Load optional CPU vision encoder & image caches.
+         if (opts.image_cache_mib > 0) {
+@@ -2163,7 +2188,7 @@ struct GlimmerEngine::Impl {
+         int cpu_ffn_layers_split = 0;
+         int total_cpu_ffn_groups = 0;
+         size_t host_ffn_bytes = 0;
+-        int max_cpu_ff_dev[2] = {0, 0};
++        int max_cpu_ff_dev[kMaxGpus] = {};
+         for (int l = 0; l < cfg.n_layers; ++l) {
+             const auto& hf = model.layers[l].host_ffn;
+             if (hf.active()) {
+@@ -2238,6 +2263,7 @@ struct GlimmerEngine::Impl {
+         max_k = (max_k + 31) & ~31;
+ 
+         // 8. Dual-GPU peer access & events.
++        if (model.num_gpus > 2) tap_pinned = true;   // every hop through host memory: no peer access needed
+         if (model.num_gpus == 2) {
+             int can01 = 0, can10 = 0;
+             cudaDeviceCanAccessPeer(&can01, 0, 1);
+@@ -2258,16 +2284,25 @@ struct GlimmerEngine::Impl {
+                 // Auto-enable pinned host bounce on non-P2P dual-GPU topologies (avoids ~150ms PCIe cudaMemcpyDefault stalls).
+                 tap_pinned = !p2p_ok;
+             }
+-            ev_tap[0].create(0, cudaEventDisableTiming);
+-            ev_tap[1].create(1, cudaEventDisableTiming);
++        }
++        if (model.num_gpus >= 2) {
++            const size_t floats = static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H);
++            for (int d = 0; d < model.num_gpus; ++d) {
++                ev_tap[d].create(d, cudaEventDisableTiming);
++                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
++                if (d + 1 < model.num_gpus) hop[d].create(d, d + 1, floats);
++            }
++            if (tap_pinned && model.df_cfg.enabled) {
++                for (const int tl : model.df_cfg.target_layers) {
++                    const int d = model.layers[static_cast<size_t>(tl - 1)].device;
++                    if (d == model.draft_device || tapx[d].h.get() != nullptr) continue;
++                    GLIMMER_CUDA_CHECK(cudaSetDevice(d));
++                    tapx[d].create(d, model.draft_device, floats);
++                }
++            }
+             ev_tap_done.create(model.draft_device, cudaEventDisableTiming);
+             ev_draft_out.create(model.draft_device, cudaEventDisableTiming);
+-            if (tap_pinned && model.df_cfg.enabled && model.draft_device == 0) {
+-                ev_stage_h2d[0].create(0, cudaEventDisableTiming);
+-            }
+-            ev_stage_h2d[1].create(1, cudaEventDisableTiming);
+             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+-            h_stage_res.alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
+         }
+ 
+         // 9. Allocate per-device workspaces, 32 MiB double-buffered tile unpack pool, and KV caches.
+@@ -2406,7 +2441,7 @@ struct GlimmerEngine::Impl {
+                         break;
+                     }
+                 }
+-                const size_t target_pool = (model.num_gpus == 2 || !dev_has_iq)
++                const size_t target_pool = (model.num_gpus >= 2 || !dev_has_iq)
+                                                ? (256ull * kMiB)
+                                                : (64ull * kMiB);
+                 size_t free_amp = 0, total_amp = 0;
+@@ -3025,14 +3060,13 @@ struct GlimmerEngine::Impl {
+         bp_head.reset();
+         ev_op0.reset();
+         ev_op1.reset();
+-        ev_tap[0].reset();
+-        ev_tap[1].reset();
++        for (int d = 0; d < kMaxGpus; ++d) {
++            ev_tap[d].reset();
++            hop[d].reset();
++            tapx[d].reset();
++        }
+         ev_tap_done.reset();
+         ev_draft_out.reset();
+-        ev_stage_h2d[0].reset();
+-        ev_stage_h2d[1].reset();
+-        stage_h2d_dev = -1;
+-        stage_h2d_pending = false;
+         if (emb_table_registered && !model.tok_embd.data.empty()) {
+             cudaHostUnregister(const_cast<uint8_t*>(model.tok_embd.data.data()));
+             emb_table_registered = false;
+@@ -3044,7 +3078,6 @@ struct GlimmerEngine::Impl {
+         h_batch_logits_cap = 0;
+         h_out_ids.reset();
+         h_out_acc.reset();
+-        h_stage_res.reset();
+         h_slot_ids.reset();
+         h_slot_pos.reset();
+         h_batch_tokens.reset();
+@@ -3413,7 +3446,7 @@ struct GlimmerEngine::Impl {
+             return a.role_order < b.role_order;
+         });
+ 
+-        size_t budget[2] = {0, 0};
++        size_t budget[kMaxGpus] = {};
+         for (int d = 0; d < model.num_gpus; ++d) {
+             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+             size_t free_b = 0, total_b = 0;
+@@ -3435,8 +3468,8 @@ struct GlimmerEngine::Impl {
+         }
+ 
+         const bool want_r4_tiled = !flags.disable_sm86_tiled;
+-        void* d_r4_tmp[2] = {nullptr, nullptr};
+-        size_t tmp_cap[2] = {0, 0};
++        void* d_r4_tmp[kMaxGpus] = {};
++        size_t tmp_cap[kMaxGpus] = {};
+         if (want_r4_tiled) {
+             for (const auto& c : cands) {
+                 if (ws[c.dev].sm_major == 8 && ws[c.dev].sm_minor == 6 && (c.mat->n_out & 15) == 0) {
+@@ -5682,41 +5715,37 @@ struct GlimmerEngine::Impl {
+             const int d = lw.device;
+             auto& w = ws[d];
+ 
+-            if (model.num_gpus == 2 && l == model.split_layer) {
++            if (l > 0 && model.layers[static_cast<size_t>(l - 1)].device != d) {
+                 const size_t bytes = static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float);
+-                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+-                if (stage_h2d_pending) {
+-                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[0].stream, ev_stage_h2d[stage_h2d_dev].get(), 0));
+-                    stage_h2d_pending = false;
+-                }
+-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_stage_res.get(), ws[0].res, bytes,
+-                                                   cudaMemcpyDeviceToHost, ws[0].stream));
+-                GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[0].get(), ws[0].stream));
+-                GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+-                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(ws[1].stream, ev_tap[0].get(), 0));
++                auto& sw = ws[d - 1];
++                auto& hx = hop[d - 1];
++                GLIMMER_CUDA_CHECK(cudaSetDevice(d - 1));
++                if (hx.pending) GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(sw.stream, hx.ev_in.get(), 0));
++                hx.pending = false;
++                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(hx.h.get(), sw.res, bytes, cudaMemcpyDeviceToHost, sw.stream));
++                GLIMMER_CUDA_CHECK(cudaEventRecord(hx.ev_out.get(), sw.stream));
++                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
++                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, hx.ev_out.get(), 0));
+                 try {
+-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].res, h_stage_res.get(), bytes,
+-                                                       cudaMemcpyHostToDevice, ws[1].stream));
+-                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[1].get(), ws[1].stream));
+-                    stage_h2d_dev = 1;
+-                    stage_h2d_pending = true;
++                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.res, hx.h.get(), bytes, cudaMemcpyHostToDevice, w.stream));
++                    GLIMMER_CUDA_CHECK(cudaEventRecord(hx.ev_in.get(), w.stream));
++                    hx.pending = true;
+                 } catch (...) {
+-                    (void)cudaSetDevice(1);
+-                    (void)cudaStreamSynchronize(ws[1].stream);
+-                    stage_h2d_pending = false;
++                    (void)cudaSetDevice(d);
++                    (void)cudaStreamSynchronize(w.stream);
+                     throw;
+                 }
+-                if (will_use_q8_1_proj(ws[1], lw.wq, T, false)) {
++                if (will_use_q8_1_proj(w, lw.wq, T, false)) {
+                     kernels::launch_rmsnorm_q8_1(
+-                        ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm,
+-                        reinterpret_cast<kernels::Q81BlockRaw*>(ws[1].q8_1), T, H, cfg.rms_eps, ws[1].stream);
+-                    ws[1].q8_1_valid = true;
+-                    ws[1].x_f16_fmt = ActBufFormat::Invalid;
++                        w.res, lw.attn_norm.d_ptr, w.x_norm,
++                        reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T, H, cfg.rms_eps, w.stream);
++                    w.q8_1_valid = true;
++                    w.x_f16_fmt = ActBufFormat::Invalid;
+                 } else {
+                     kernels::launch_rmsnorm(
+-                        ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, ws[1].stream);
+-                    ws[1].q8_1_valid = false;
+-                    ws[1].x_f16_fmt = ActBufFormat::Invalid;
++                        w.res, lw.attn_norm.d_ptr, w.x_norm, T, H, cfg.rms_eps, w.stream);
++                    w.q8_1_valid = false;
++                    w.x_f16_fmt = ActBufFormat::Invalid;
+                 }
+             } else {
+                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+@@ -6000,7 +6029,7 @@ struct GlimmerEngine::Impl {
+             }
+ 
+             // FFN (hybrid CPU+GPU overlap or fused SwiGLU GEMV or TC16/prefill) + post-FFN norm (1e-8f) + fused Q8_1!
+-            const bool cross = (model.num_gpus == 2 && l + 1 == model.split_layer);
++            const bool cross = (!last_layer && model.layers[static_cast<size_t>(l + 1)].device != d);
+             const float* next_w = last_layer ? model.output_norm.d_ptr
+                                              : (cross ? lw.post_ffw_norm.d_ptr : model.layers[l + 1].attn_norm.d_ptr);
+             const bool emit_next_q8 =
+@@ -6018,32 +6047,25 @@ struct GlimmerEngine::Impl {
+                         static_cast<size_t>(H) * sizeof(float), static_cast<size_t>(T),
+                         cudaMemcpyDeviceToDevice, w.stream));
+                 } else if (tap_pinned) {
+-                    // Async pinned-host bounce using cross-device stream events (zero host CPU sync stalls!).
+-                    const size_t t_bytes = static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float);
++                    // Host bounce between the streams of the two cards, no host wait.
++                    const size_t row = static_cast<size_t>(H) * sizeof(float);
++                    auto& tx = tapx[d];
+                     GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+-                    if (stage_h2d_pending) {
+-                        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, ev_stage_h2d[stage_h2d_dev].get(), 0));
+-                        stage_h2d_pending = false;
+-                    }
+-                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+-                        h_stage_res.get(), w.res, t_bytes, cudaMemcpyDeviceToHost, w.stream));
+-                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[d].get(), w.stream));
++                    if (tx.pending) GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, tx.ev_in.get(), 0));
++                    tx.pending = false;
++                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tx.h.get(), w.res, static_cast<size_t>(T) * row, cudaMemcpyDeviceToHost, w.stream));
++                    GLIMMER_CUDA_CHECK(cudaEventRecord(tx.ev_out.get(), w.stream));
+                     GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+-                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap[d].get(), 0));
++                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, tx.ev_out.get(), 0));
+                     try {
+                         GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+-                            tw.taps + static_cast<size_t>(tap_idx) * static_cast<size_t>(H),
+-                            5ULL * static_cast<size_t>(H) * sizeof(float),
+-                            h_stage_res.get(), static_cast<size_t>(H) * sizeof(float),
+-                            static_cast<size_t>(H) * sizeof(float), static_cast<size_t>(T),
+-                            cudaMemcpyHostToDevice, tw.stream));
+-                        GLIMMER_CUDA_CHECK(cudaEventRecord(ev_stage_h2d[model.draft_device].get(), tw.stream));
+-                        stage_h2d_dev = model.draft_device;
+-                        stage_h2d_pending = true;
++                            tw.taps + static_cast<size_t>(tap_idx) * static_cast<size_t>(H), 5ULL * row,
++                            tx.h.get(), row, row, static_cast<size_t>(T), cudaMemcpyHostToDevice, tw.stream));
++                        GLIMMER_CUDA_CHECK(cudaEventRecord(tx.ev_in.get(), tw.stream));
++                        tx.pending = true;
+                     } catch (...) {
+                         (void)cudaSetDevice(model.draft_device);
+                         (void)cudaStreamSynchronize(tw.stream);
+-                        stage_h2d_pending = false;
+                         throw;
+                     }
+                     GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+@@ -6190,7 +6212,7 @@ struct GlimmerEngine::Impl {
+         const int target_tokens = std::min(max_ctx, needed_tokens);
+         const size_t need_bytes = static_cast<size_t>(target_tokens) * rb;
+ 
+-        size_t grow_dev[2] = {0, 0};
++        size_t grow_dev[kMaxGpus] = {};
+         size_t min_mapped = SIZE_MAX;
+         bool has_vmm = false;
+         for (int l = 0; l < cfg.n_layers; ++l) {
+@@ -6209,7 +6231,7 @@ struct GlimmerEngine::Impl {
+             kv_mapped_tokens = max_ctx;
+             return;
+         }
+-        if (grow_dev[0] == 0 && grow_dev[1] == 0) {
++        if (std::all_of(grow_dev, grow_dev + kMaxGpus, [](size_t g) { return g == 0; })) {
+             kv_mapped_tokens = (rb > 0) ? std::min(max_ctx, static_cast<int>(min_mapped / rb)) : max_ctx;
+             return;
+         }
+@@ -6238,7 +6260,7 @@ struct GlimmerEngine::Impl {
+             cudaSetDevice(0);
+         }
+ 
+-        bool grew_dev[2] = {false, false};
++        bool grew_dev[kMaxGpus] = {};
+         size_t new_min_mapped = SIZE_MAX;
+         for (int l = 0; l < cfg.n_layers; ++l) {
+             if (cfg.sw_pattern[l] != 0) continue;
+diff --git a/engine/src/glimmer/glimmer_engine.hpp b/engine/src/glimmer/glimmer_engine.hpp
+index ee3cf5d..ef7c6f4 100644
+--- a/engine/src/glimmer/glimmer_engine.hpp
++++ b/engine/src/glimmer/glimmer_engine.hpp
+@@ -58,6 +58,14 @@ enum class VisionDeviceMode {
+     Gpu = 2
+ };
+ 
++// More than two cards, --layer-split and request lanes are in glimmer_engine.cu only; the HIP, SYCL and Metal engines share
++// this header and glimmer_main.cpp.
++#if defined(STRATA_GLIMMER_HIP) || defined(STRATA_GLIMMER_SYCL) || defined(STRATA_GLIMMER_METAL)
++#define GLIMMER_CUDA_ENGINE 0
++#else
++#define GLIMMER_CUDA_ENGINE 1
++#endif
++
+ struct GlimmerEngineOptions {
+     std::string target_gguf;
+     std::string draft_gguf;
+@@ -74,6 +82,7 @@ struct GlimmerEngineOptions {
+     int suffix_mode = -1;                   // -1 = auto (ON standalone & chained), 0 = off, 1 = force on
+     int draft_offer_k = 15;                 // 4, 7, 8, or 15 proposals verified per DFlash-2 round
+     int split_layer = 0;                    // 0 = auto byte-balanced dual-GPU layer cut
++    std::vector<int> layer_counts;          // layers per card (--layer-split a,b,c...), empty = auto
+     int prefill_fp8 = -1;                   // -1 = auto (ON on SM89/120/121), 0 = force BF16/FP16, 1 = force FP8
+     bool fast_exp2 = false;
+     bool disable_tc16 = false;
+@@ -113,7 +122,7 @@ struct EngineRuntimeInfo {
+     bool suffix_enabled = false;
+     bool fp8_prefill_active = false;
+     bool paged_batch_active = false;
+-    size_t vram_bytes[2] = {0, 0};
++    size_t vram_bytes[8] = {};
+     size_t host_ffn_bytes = 0;
+ };
+ 
+diff --git a/engine/src/glimmer/glimmer_main.cpp b/engine/src/glimmer/glimmer_main.cpp
+index 383e621..4c8efa3 100644
+--- a/engine/src/glimmer/glimmer_main.cpp
++++ b/engine/src/glimmer/glimmer_main.cpp
+@@ -1524,7 +1524,7 @@ void print_usage() {
+               << "  strata-glimmer --info MODEL.gguf [--kv]\n"
+               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
+               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
+-              << "                 [--gpus 1|2] [--capacity|--ctx N] [--split-layer N]\n"
++              << "                 [--gpus N] [--capacity|--ctx N] [--split-layer N] [--layer-split A,B,..]\n"
+               << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
+               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
+               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
+@@ -1602,6 +1602,13 @@ int main(int argc, char** argv) {
+                 opts.gpus = std::stoi(argv[++i]);
+             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {
+                 opts.max_context = std::stoi(argv[++i]);
++#if GLIMMER_CUDA_ENGINE
++            } else if (a == "--layer-split" && i + 1 < argc) {
++                std::stringstream ss(argv[++i]);
++                std::string part;
++                opts.layer_counts.clear();
++                while (std::getline(ss, part, ',')) opts.layer_counts.push_back(std::stoi(part));
++#endif
+             } else if (a == "--split-layer" && i + 1 < argc) {
+                 opts.split_layer = std::max(0, std::stoi(argv[++i]));
+             } else if (a == "--kv") {
+diff --git a/engine/src/glimmer/glimmer_model.hpp b/engine/src/glimmer/glimmer_model.hpp
+index 0a81496..e0fdf8e 100644
+--- a/engine/src/glimmer/glimmer_model.hpp
++++ b/engine/src/glimmer/glimmer_model.hpp
+@@ -145,6 +145,7 @@ struct HostEmbedding {
+ };
+ 
+ struct GlimmerLoadOptions {
++    std::vector<int> layer_dev;   // 3..8 cards (or an explicit split): the card of each layer
+     bool host_selector = false;     // keep DFlash-2 pred/succ tables in pinned host RAM
+     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
+     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
+@@ -209,26 +210,26 @@ public:
+ 
+     int num_gpus = 1;
+     int split_layer = 52; // layers [0..split_layer) on GPU 0, [split_layer..n_layers) on GPU 1
+-    size_t vram_bytes[2] = {0, 0};
++    static constexpr int kMaxGpus = 8;
++    size_t vram_bytes[kMaxGpus] = {};
+ 
+     ~GlimmerModelData() { free_all(); }
+ 
+     void free_all() {
+-        for (void* p : allocs_dev0_) { cudaSetDevice(0); cudaFree(p); }
+-        for (void* p : allocs_dev1_) { cudaSetDevice(1); cudaFree(p); }
+-        allocs_dev0_.clear();
+-        allocs_dev1_.clear();
++        for (int d = 0; d < kMaxGpus; ++d) {
++            for (void* p : allocs_[d]) { cudaSetDevice(d); cudaFree(p); }
++            allocs_[d].clear();
++        }
+         if (h_sel_pred) { cudaFreeHost(h_sel_pred); h_sel_pred = nullptr; }
+         if (h_sel_succ) { cudaFreeHost(h_sel_succ); h_sel_succ = nullptr; }
+         h_sel_pred_bytes = 0;
+         h_sel_succ_bytes = 0;
+         selector_on_host = false;
+-        vram_bytes[0] = 0;
+-        vram_bytes[1] = 0;
++        for (size_t& b : vram_bytes) b = 0;
+     }
+ 
+     void* gpu_alloc_upload(int dev, const void* host_ptr, size_t bytes) {
+-        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
++        auto& vec = allocs_[dev];
+         vec.reserve(vec.size() + 1);
+         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+         void* d = nullptr;
+@@ -242,7 +243,7 @@ public:
+     }
+ 
+     void replace_gpu_alloc(int dev, void* old_ptr, void* new_ptr, size_t old_bytes, size_t new_bytes) {
+-        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
++        auto& vec = allocs_[dev];
+         GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+         bool replaced = false;
+         for (void*& p : vec) {
+@@ -696,7 +697,7 @@ public:
+ 
+     void load(const std::string& target_gguf, const std::string& draft_gguf, int gpus,
+               int split_override = 0, const GlimmerLoadOptions& opts = {}) {
+-        if (gpus != 1 && gpus != 2) throw std::runtime_error("Supported --gpus: 1 or 2");
++        if (gpus < 1 || gpus > kMaxGpus) throw std::runtime_error("Supported --gpus: 1 to 8");
+         num_gpus = gpus;
+ 
+         auto gm = GgufReader::open(target_gguf);
+@@ -765,6 +766,22 @@ public:
+ 
+         if (num_gpus == 1) {
+             split_layer = cfg.n_layers;
++        } else if (!opts.layer_dev.empty()) {
++            if (static_cast<int>(opts.layer_dev.size()) != cfg.n_layers || opts.layer_dev.front() != 0 ||
++                opts.layer_dev.back() != num_gpus - 1) {
++                throw std::runtime_error("layer split does not cover all layers and cards");
++            }
++            for (int l = 1; l < cfg.n_layers; ++l) {
++                const int step = opts.layer_dev[static_cast<size_t>(l)] - opts.layer_dev[static_cast<size_t>(l - 1)];
++                if (step != 0 && step != 1) throw std::runtime_error("layer split must give every card consecutive layers");
++            }
++            split_layer = 0;
++            while (opts.layer_dev[static_cast<size_t>(split_layer)] == 0) ++split_layer;
++            std::string cuts;
++            for (int d = 0; d < num_gpus; ++d) {
++                cuts += (d ? "," : "") + std::to_string(std::count(opts.layer_dev.begin(), opts.layer_dev.end(), d));
++            }
++            std::fprintf(stderr, "[glimmer] layers per card: %s\n", cuts.c_str());
+         } else if (split_override > 0 && split_override < cfg.n_layers) {
+             split_layer = split_override;
+         } else {
+@@ -780,14 +797,14 @@ public:
+             std::fprintf(stderr, "[glimmer] auto asymmetric split_layer=%d/%d (bw0=%.0f bw1=%.0f)\n",
+                          split_layer, cfg.n_layers, bw0, bw1);
+         }
+-        const int tail_dev = (num_gpus == 1) ? 0 : 1;
++        const int tail_dev = num_gpus - 1;
+ 
+         layers.resize(static_cast<size_t>(cfg.n_layers));
+         const int q_dim = cfg.n_head * cfg.head_dim;
+         const int kv_dim = cfg.n_kv * cfg.head_dim;
+         const size_t max_pack_elems = static_cast<size_t>(cfg.n_ff) * static_cast<size_t>(cfg.n_embd);
+         for (int l = 0; l < cfg.n_layers; ++l) {
+-            const int dev = (l < split_layer) ? 0 : 1;
++            const int dev = opts.layer_dev.empty() ? ((l < split_layer) ? 0 : 1) : opts.layer_dev[static_cast<size_t>(l)];
+             auto& lw = layers[l];
+             lw.device = dev;
+             const std::string p = "blk." + std::to_string(l) + ".";
+@@ -830,7 +847,7 @@ public:
+ 
+     int pick_draft_device(const std::string& draft_gguf, const GgufReader& gm, int tail_dev,
+                           bool host_selector = false) const {
+-        if (num_gpus < 2 || tail_dev == 0) return tail_dev;
++        if (num_gpus != 2) return tail_dev;
+         const char* env = std::getenv("GLIMMER_DRAFT_DEVICE");
+         if (env && std::strcmp(env, "tail") == 0) return tail_dev;
+         if (env && std::strcmp(env, "0") == 0) return 0;
+@@ -961,8 +978,7 @@ public:
+     }
+ 
+ private:
+-    std::vector<void*> allocs_dev0_;
+-    std::vector<void*> allocs_dev1_;
++    std::vector<void*> allocs_[kMaxGpus];
+ };
+ 
+ } // namespace strata::glimmer
+diff --git a/engine/src/glimmer/glimmer_planner.hpp b/engine/src/glimmer/glimmer_planner.hpp
+index 4316482..f16169f 100644
+--- a/engine/src/glimmer/glimmer_planner.hpp
++++ b/engine/src/glimmer/glimmer_planner.hpp
+@@ -22,6 +22,7 @@ namespace strata::glimmer {
+ 
+ inline constexpr int kGlimmerLayers = 52;
+ inline constexpr int kGlimmerGlobalLayers = 13;
++inline constexpr int kGlimmerMaxGpus = 8;
+ inline constexpr int kGlimmerSwaLayers = 39;
+ inline constexpr int kGlimmerFfnGroups = 78;
+ inline constexpr int kGlimmerKvHeads = 2;
+@@ -288,7 +289,7 @@ inline uint64_t glimmer_vram_safety_reserve(uint64_t vram_bytes, bool is_uma) no
+ }
+ 
+ struct GlimmerPlacementRequest {
+-    uint64_t vram_bytes[2] = {0, 0};
++    uint64_t vram_bytes[kGlimmerMaxGpus] = {};
+     int n_gpus = 1;
+     int sm_major = 12;
+     int sm_minor = 0;
+@@ -335,7 +336,7 @@ struct GlimmerPlacementPlan {
+     uint64_t vram_safety_reserve_bytes = 0;
+     uint64_t pinned_soft_reserve_bytes = 640ull * kMiB;
+     uint64_t pinned_hard_reserve_bytes = 160ull * kMiB;
+-    uint64_t usable_vram_bytes[2] = {0, 0};
++    uint64_t usable_vram_bytes[kGlimmerMaxGpus] = {};
+ 
+     // KV configuration.
+     GlimmerKvFormat swa_kv_format = GlimmerKvFormat::Fp16;
+@@ -368,6 +369,8 @@ struct GlimmerPlacementPlan {
+ 
+     // Dual-GPU byte-balanced layer cut: GPU 0 holds [0, split_layer), GPU 1 holds [split_layer, 52).
+     int split_layer = kGlimmerLayers;
++    // 3..8 cards: the card of each layer (consecutive layers, every card at least one).
++    std::array<int, kGlimmerLayers> layer_dev{};
+ 
+     // Human-readable diagnostic summary.
+     std::string note;
+@@ -397,7 +400,7 @@ inline uint64_t estimate_swa_kv_bytes(int swa_ring_tokens, int parallel,
+ // Computes the whole-PC placement plan without silently shrinking ctx or parallel.
+ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest& req) {
+     GlimmerPlacementPlan plan;
+-    const int n_gpus = std::clamp(req.n_gpus, 1, 2);
++    const int n_gpus = std::clamp(req.n_gpus, 1, kGlimmerMaxGpus);
+     plan.ctx = std::clamp(req.requested_ctx, 4096, 1048576);
+     plan.parallel = std::clamp(req.requested_parallel, 1, 64);
+ 
+@@ -423,7 +426,8 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
+             plan.usable_vram_bytes[d] = (req.vram_bytes[d] > res) ? (req.vram_bytes[d] - res) : 0;
+         }
+     }
+-    const uint64_t total_usable_vram = plan.usable_vram_bytes[0] + plan.usable_vram_bytes[1];
++    uint64_t total_usable_vram = 0;
++    for (int d = 0; d < n_gpus; ++d) total_usable_vram += plan.usable_vram_bytes[d];
+ 
+     // 2. Host Selector placement (<= 16 GB VRAM discrete).
+     if (!req.is_uma && req.vram_bytes[0] > 0 && req.vram_bytes[0] <= 16ull * kGiB + 512ull * kMiB) {
+@@ -808,6 +812,32 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
+     } else {
+         plan.split_layer = kGlimmerLayers;
+     }
++    if (n_gpus > 2) {
++        // Equal layer counts keep the pipeline balanced; the tail also holds the head and the drafter, so it takes fewer when short.
++        const uint64_t tail_overhead = req.head_and_norms_bytes + (plan.draft_enabled ? req.draft_bytes : 0) + 1ull * kGiB;
++        double share[kGlimmerMaxGpus] = {}, total = 0.0;
++        for (int d = 0; d < n_gpus; ++d) {
++            uint64_t u = plan.usable_vram_bytes[d];
++            if (d == n_gpus - 1) u = (u > tail_overhead) ? (u - tail_overhead) : 0ull;
++            share[d] = static_cast<double>(u);
++            total += share[d];
++        }
++        for (int pass = 0; pass < n_gpus; ++pass) {   // no card above the mean of the rest: spare memory does not make a card faster
++            const double mean = total / n_gpus;
++            total = 0.0;
++            for (int d = 0; d < n_gpus; ++d) { share[d] = std::min(share[d], mean); total += share[d]; }
++        }
++        int start = 0;
++        double acc = 0.0;
++        for (int d = 0; d < n_gpus; ++d) {
++            acc += share[d];
++            int end = (d == n_gpus - 1) ? kGlimmerLayers
++                                        : static_cast<int>(acc / std::max(1.0, total) * kGlimmerLayers + 0.5);
++            end = std::clamp(end, start + 1, kGlimmerLayers - (n_gpus - 1 - d));
++            for (int l = start; l < end; ++l) plan.layer_dev[static_cast<size_t>(l)] = d;
++            start = end;
++        }
++    }
+ 
+     plan.note = std::string("arch=") + glimmer_arch_name(plan.arch) +
+                 " swa_kv=" + glimmer_kv_format_name(plan.swa_kv_format) +
