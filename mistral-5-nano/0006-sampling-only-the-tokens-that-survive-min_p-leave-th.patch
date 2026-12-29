@@ -1,0 +1,418 @@
+From eb4ac6cd06e18309969920e75dafb50629addbbb Mon Sep 17 00:00:00 2001
+From: munhenhos <munhenhos@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:36:41 +0000
+Subject: [PATCH 6/8] sampling: only the tokens that survive min_p leave the
+ card, not whole rows of logits
+
+---
+ engine/src/nemochonk/nc_engine.cu     | 83 +++++++++++++++++++++----
+ engine/src/nemochonk/nc_kernels.cu    |  4 +-
+ engine/src/nemochonk/nc_kernels.cuh   |  5 ++
+ engine/src/nemochonk/nc_sampling.hpp  | 88 ++++++++++++++++-----------
+ engine/src/nemochonk/nc_unit_test.cpp | 55 ++++++++++++++++-
+ 5 files changed, 185 insertions(+), 50 deletions(-)
+
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index b2d10e0..11c262f 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -19,6 +19,7 @@
+ #include <numeric>
+ #include <random>
+ #include <thread>
++#include <cfloat>
+ #include <unordered_map>
+ #include <unordered_set>
+ 
+@@ -295,7 +296,6 @@ struct GpuCtx {
+     void* d_cublas_ws = nullptr;
+     std::vector<void*> allocs;
+ 
+-    int card_groups = 0;  // descriptors to launch for the list the card wrote last (--card-dispatch)
+ 
+     // Each stage builds its own routing lists while other stages are running.
+     std::vector<std::vector<std::pair<int, float>>> gpu_buckets, peer_buckets, cpu_buckets;
+@@ -772,6 +772,56 @@ struct NcEngine::Impl {
+         return true;
+     }
+     std::vector<float> h_spec_logits;      // one verify row of logits for MTP speculative sampling
++
++    // Rows of logits reduced on the card to the tokens that survive the min_p cut: a full row is 1 MB for this vocabulary.
++    static constexpr int LOGIT_ROWS = 6;      // last token + 5 drafts
++    static constexpr int ROW_CANDS  = 1024;   // kept on the card per row
++    static constexpr int ROW_FIRST  = 128;    // copied at once; the rest only when a row has more
++    int32_t* d_row_cnt = nullptr;
++    float*   d_row_max = nullptr;
++    float*   d_row_val = nullptr;
++    int32_t* d_row_id  = nullptr;
++    uint8_t* h_rows    = nullptr;
++    static size_t h_rows_bytes() { return (size_t)LOGIT_ROWS * (4 + ROW_CANDS * 8); }
++
++    // Fills dists[0..rows) from gl.d_logits. false with an empty err: use the full rows (min_p off, or too many candidates).
++    bool row_dists(GpuCtx& gl, int rows, int V, const NcSamplingParams& sp, std::vector<NcSamplingDist>& dists, std::string& err) {
++        if (!(sp.min_p > 0.0f && sp.min_p < 1.0f) || sp.temp <= 0.0f || rows > LOGIT_ROWS || !h_rows) return false;
++        for (int r = 0; r < rows; ++r) {
++            nc_filter_logits_f32(gl.d_logits + (size_t)r * V, V, sp.temp, sp.min_p, d_row_max + (size_t)r * 64, d_row_cnt + r,
++                                 d_row_val + (size_t)r * ROW_CANDS, d_row_id + (size_t)r * (ROW_CANDS + 64), ROW_CANDS, gl.stream);
++        }
++        int32_t* h_cnt = reinterpret_cast<int32_t*>(h_rows);
++        float*   h_val = reinterpret_cast<float*>(h_rows + (size_t)LOGIT_ROWS * 4);
++        int32_t* h_id  = reinterpret_cast<int32_t*>(h_rows + (size_t)LOGIT_ROWS * (4 + ROW_CANDS * 4));
++        NC_CUDA_CHECK(cudaMemcpyAsync(h_cnt, d_row_cnt, (size_t)rows * 4, cudaMemcpyDeviceToHost, gl.stream));
++        NC_CUDA_CHECK(cudaMemcpy2DAsync(h_val, ROW_CANDS * 4, d_row_val, ROW_CANDS * 4, ROW_FIRST * 4, (size_t)rows, cudaMemcpyDeviceToHost, gl.stream));
++        NC_CUDA_CHECK(cudaMemcpy2DAsync(h_id, ROW_CANDS * 4, d_row_id, (ROW_CANDS + 64) * 4, ROW_FIRST * 4, (size_t)rows, cudaMemcpyDeviceToHost, gl.stream));
++        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
++        bool more = false;
++        for (int r = 0; r < rows; ++r) {
++            if (h_cnt[r] < 1 || h_cnt[r] > ROW_CANDS) return false;
++            if (h_cnt[r] <= ROW_FIRST) continue;
++            const size_t rest = (size_t)(h_cnt[r] - ROW_FIRST) * 4, at = (size_t)r * ROW_CANDS + ROW_FIRST;
++            NC_CUDA_CHECK(cudaMemcpyAsync(h_val + at, d_row_val + at, rest, cudaMemcpyDeviceToHost, gl.stream));
++            NC_CUDA_CHECK(cudaMemcpyAsync(h_id + at, d_row_id + (size_t)r * (ROW_CANDS + 64) + ROW_FIRST, rest, cudaMemcpyDeviceToHost, gl.stream));
++            more = true;
++        }
++        if (more) NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
++        dists.resize((size_t)rows);
++        std::vector<std::pair<float, int>> cands;
++        for (int r = 0; r < rows; ++r) {
++            cands.clear();
++            float max_l = -FLT_MAX;
++            for (int i = 0; i < h_cnt[r]; ++i) {
++                const float l = h_val[(size_t)r * ROW_CANDS + i];
++                max_l = std::max(max_l, l);
++                cands.push_back({l, h_id[(size_t)r * ROW_CANDS + i]});
++            }
++            nc_dist_from_candidates(cands, max_l, sp, dists[(size_t)r]);
++        }
++        return true;
++    }
+     int fp8_linear_count = 0;
+     int kquant_linear_count = 0;
+     int kquant_expert_count = 0;
+@@ -2391,8 +2441,8 @@ struct NcEngine::Impl {
+                 nc_card_tasks(g.d_topk_ids, g.d_topk_wts, m.card_experts(E), g.d_w1_ptrs, g.d_s1_ptrs, g.d_w2_ptrs, g.d_s2_ptrs,
+                               g.d_task_tok, g.d_task_wt, K, g.stream);
+             } else {
+-                g.card_groups = nc_card_groups(g.d_topk_ids, g.d_topk_wts, m.card_experts(E), g.d_card_cnt, g.d_card_off, g.d_groups,
+-                                               g.d_task_tok, g.d_task_wt, T, K, max_group(g, m, cfg, T), g.stream);
++                nc_card_groups(g.d_topk_ids, g.d_topk_wts, m.card_experts(E), g.d_card_cnt, g.d_card_off, g.d_groups,
++                               g.d_task_tok, g.d_task_wt, T, K, max_group(g, m, cfg, T), g.stream);
+             }
+             cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
+             return;
+@@ -2451,7 +2501,7 @@ struct NcEngine::Impl {
+         if (m.d_slot_of) {
+             plan.use_grouped_gpu = (T > 1);
+             plan.n_gpu_tasks = T * K;
+-            plan.n_gpu_groups = (T > 1) ? g.card_groups : 0;
++            plan.n_gpu_groups = (T > 1) ? nc_card_group_bound(T, K, E, max_group(g, m, cfg, T)) : 0;
+             plan.use_task_pkt = plan.use_group_pkt = false;
+             stats.total_expert_lookups += (uint64_t)T * K;
+             stats.vram_expert_hits += (uint64_t)T * K;
+@@ -3234,6 +3284,7 @@ void NcEngine::unload() {
+     if (impl_->h_emb_stage) { cudaFreeHost(impl_->h_emb_stage); impl_->h_emb_stage = nullptr; }
+     if (impl_->h_prefill_emb) { cudaFreeHost(impl_->h_prefill_emb); impl_->h_prefill_emb = nullptr; }
+     if (impl_->h_streams_bridge) { cudaFreeHost(impl_->h_streams_bridge); impl_->h_streams_bridge = nullptr; }
++    if (impl_->h_rows) { cudaFreeHost(impl_->h_rows); impl_->h_rows = nullptr; }
+     impl_->cpu_pool.reset();
+     impl_->st.close();
+     impl_->gguf.close();
+@@ -3910,6 +3961,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(1, err))) return false;
+         if (!(gl.d_cand_val     = gl.dev_alloc<float>(1024, err))) return false;
+         if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>(1024 + 64, err))) return false;
++        if (!(impl_->d_row_cnt = gl.dev_alloc<int32_t>(Impl::LOGIT_ROWS, err))) return false;
++        if (!(impl_->d_row_max = gl.dev_alloc<float>((size_t)Impl::LOGIT_ROWS * 64, err))) return false;
++        if (!(impl_->d_row_val = gl.dev_alloc<float>((size_t)Impl::LOGIT_ROWS * Impl::ROW_CANDS, err))) return false;
++        if (!(impl_->d_row_id  = gl.dev_alloc<int32_t>((size_t)Impl::LOGIT_ROWS * (Impl::ROW_CANDS + 64), err))) return false;
++        NC_CUDA_CHECK(cudaMallocHost(&impl_->h_rows, Impl::h_rows_bytes()));
+ 
+         const bool embedded_mtp = cfg_.gguf_mtp_block >= 0 && opts.mtp_dir.empty();
+         const bool use_gguf_mtp = impl_->has_mtp_gguf || embedded_mtp;
+@@ -5168,9 +5224,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
+     if ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
+         int nxt = 0;
+         if (sp) {
+-            std::vector<float> lg;
+-            if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
+-            nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
++            if (!forward_and_sample(&last_token, 1, sp->temp, sp->top_p, sp->min_p, sp->top_k, (*rng)(), &nxt, err)) return false;
+         } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
+             return false;
+         }
+@@ -5205,9 +5259,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
+         if (!impl_->mtp.loaded || req_depth <= 0) {
+             int nxt = 0;
+             if (sp) {
+-                std::vector<float> lg;
+-                if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
+-                nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
++                if (!forward_and_sample(&last_token, 1, sp->temp, sp->top_p, sp->min_p, sp->top_k, (*rng)(), &nxt, err)) return false;
+             } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
+                 return false;
+             }
+@@ -5297,7 +5349,16 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams*
+             if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
+             return row.data();
+         };
+-        accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
++        std::vector<NcSamplingDist> dists;
++        std::string row_err;
++        if (impl_->row_dists(gl, Vlen, V, *sp, dists, row_err)) {
++            accepted = nc_spec_verify_dists(draft_ids, [&](int i, NcSamplingDist& d) { d = dists[(size_t)i]; return true; }, *rng, out_tokens);
++        } else if (row_err.empty()) {
++            accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
++        } else {
++            accepted = -1;
++            copy_err = row_err;
++        }
+         if (accepted < 0) {
+             err = "MTP speculative sampling: logits copy failed: " + copy_err;
+             return false;
+diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
+index ac2ff0e..fd42de4 100644
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -5349,11 +5349,11 @@ void nc_card_tasks(const int32_t* ids, const float* wts, const NcCardExperts& x,
+ int nc_card_groups(const int32_t* ids, const float* wts, const NcCardExperts& x, int32_t* cnt, int32_t* off, GpuExpertGroup* groups,
+                    int32_t* tok, float* wt, int T, int K, int G, cudaStream_t stream) {
+     const int n = T * K;
++    const int bound = nc_card_group_bound(T, K, x.E, G);
+     if (n <= CARD_FEW && T <= G) {  // a token names an expert once, so no expert needs a second group
+         k_card_few<<<1, CARD_FEW, 0, stream>>>(ids, wts, x, groups, tok, wt, n, K);
+-        return n;
++        return bound;
+     }
+-    const int bound = std::min(n, x.E + n / G);
+     cudaMemsetAsync(cnt, 0, (size_t)x.E * sizeof(int32_t), stream);
+     k_card_count<<<(n + 255) / 256, 256, 0, stream>>>(ids, cnt, n, x.E);
+     k_card_layout<<<1, 512, 0, stream>>>(cnt, x, off, groups, G, bound);
+diff --git a/engine/src/nemochonk/nc_kernels.cuh b/engine/src/nemochonk/nc_kernels.cuh
+index 902a839..c198ace 100644
+--- a/engine/src/nemochonk/nc_kernels.cuh
++++ b/engine/src/nemochonk/nc_kernels.cuh
+@@ -318,6 +318,11 @@ void nc_card_tasks(const int32_t* ids, const float* wts, const NcCardExperts& x,
+                    const uint8_t** w2, const uint8_t** s2, int32_t* tok, float* wt, int K, cudaStream_t stream);
+ // T tokens: the groups of nc_mxfp4_experts_gpu_grouped with at most G tokens each. Returns how many descriptors to launch
+ // (unused ones at the end have count 0). cnt and off hold one number per expert.
++// Descriptors to launch for a list of T tokens x K experts in groups of up to G tokens; the unused ones have count 0.
++inline int nc_card_group_bound(int T, int K, int E, int G) {
++    const int n = T * K;
++    return (n <= 64 && T <= G) ? n : (n < E + n / G ? n : E + n / G);
++}
+ int nc_card_groups(const int32_t* ids, const float* wts, const NcCardExperts& x, int32_t* cnt, int32_t* off, GpuExpertGroup* groups,
+                    int32_t* tok, float* wt, int T, int K, int G, cudaStream_t stream);
+ 
+diff --git a/engine/src/nemochonk/nc_sampling.hpp b/engine/src/nemochonk/nc_sampling.hpp
+index aaec1e5..e878ce7 100644
+--- a/engine/src/nemochonk/nc_sampling.hpp
++++ b/engine/src/nemochonk/nc_sampling.hpp
+@@ -66,34 +66,16 @@ inline int nc_argmax_logits(const float* logits, int V) {
+     return best;
+ }
+ 
+-inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
++// Sort, top_k, softmax at the temperature and top_p over the tokens that survived the min_p cut (max_l = largest logit).
++inline void nc_dist_from_candidates(std::vector<std::pair<float, int>>& cands, float max_l, const NcSamplingParams& sp, NcSamplingDist& d) {
+     d.ids.clear();
+     d.w.clear();
+     d.total = 0.0;
+     d.greedy = false;
+-    auto set_greedy = [&]() {
+-        d.ids.assign(1, nc_argmax_logits(logits, V));
+-        d.w.assign(1, 1.0);
+-        d.total = 1.0;
+-        d.greedy = true;
+-    };
+-    if (sp.temp <= 0.0f) { set_greedy(); return; }
+-
+-    float max_l = logits[0];
+-    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
+     const float inv_t = 1.0f / sp.temp;
+-
+-    // Pre-filter candidates using min_p in log-space for fast O(V) sampling over the 262k vocab
+-    float min_logit_cut = -1e30f;
+-    if (sp.min_p > 0.0f && sp.min_p < 1.0f) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
+-    std::vector<std::pair<float, int>> cands;
+-    cands.reserve(4096);
+-    for (int i = 0; i < V; ++i) {
+-        if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
+-    }
+-    if (cands.empty()) { set_greedy(); return; }
+-
+-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
++        return a.first > b.first || (a.first == b.first && a.second < b.second);  // the same order whatever order they came in
++    });
+     if (sp.top_k > 0 && (int)cands.size() > sp.top_k) cands.resize((size_t)sp.top_k);
+ 
+     double sum = 0.0;
+@@ -122,6 +104,34 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
+     }
+ }
+ 
++inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
++    d.ids.clear();
++    d.w.clear();
++    d.total = 0.0;
++    d.greedy = false;
++    auto set_greedy = [&]() {
++        d.ids.assign(1, nc_argmax_logits(logits, V));
++        d.w.assign(1, 1.0);
++        d.total = 1.0;
++        d.greedy = true;
++    };
++    if (sp.temp <= 0.0f) { set_greedy(); return; }
++
++    float max_l = logits[0];
++    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
++
++    // Pre-filter candidates using min_p in log-space for fast O(V) sampling over the 262k vocab
++    float min_logit_cut = -1e30f;
++    if (sp.min_p > 0.0f && sp.min_p < 1.0f) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
++    std::vector<std::pair<float, int>> cands;
++    cands.reserve(4096);
++    for (int i = 0; i < V; ++i) {
++        if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
++    }
++    if (cands.empty()) { set_greedy(); return; }
++    nc_dist_from_candidates(cands, max_l, sp, d);
++}
++
+ inline int nc_sample_dist(const NcSamplingDist& d, std::mt19937_64& rng) {
+     if (d.greedy) return d.ids[0];
+     std::uniform_real_distribution<double> dist(0.0, d.total);
+@@ -171,29 +181,35 @@ inline int nc_spec_accept_or_resample(const NcSamplingDist& d, int draft, std::m
+     return last;
+ }
+ 
+-// Verifies a chain of deterministic drafts by speculative sampling. target_logits(i) returns the target model's
+-// logits (V floats) for the position that follows drafts[0..i), for i = 0..drafts.size(), or nullptr on failure.
+-// Appends the accepted drafts to out_tokens, then the replacement for the first rejected draft or, when every draft
+-// was accepted, a bonus token sampled from the last position. Returns the number of accepted drafts, -1 on failure.
+-template <class TargetLogitsFn>
+-inline int nc_spec_verify_drafts(const std::vector<int>& drafts, int V, const NcSamplingParams& sp,
+-                                 TargetLogitsFn&& target_logits, std::mt19937_64& rng, std::vector<int>& out_tokens) {
++// The same with ready distributions: target_dist(i, d) fills d for the position that follows drafts[0..i), false on failure.
++template <class TargetDistFn>
++inline int nc_spec_verify_dists(const std::vector<int>& drafts, TargetDistFn&& target_dist, std::mt19937_64& rng, std::vector<int>& out_tokens) {
+     NcSamplingDist d;
+     int accepted = 0;
+     for (size_t i = 0; i < drafts.size(); ++i) {
+-        const float* lg = target_logits((int)i);
+-        if (!lg) return -1;
+-        nc_sampling_dist(lg, V, sp, d);
++        if (!target_dist((int)i, d)) return -1;
+         bool ok = false;
+         out_tokens.push_back(nc_spec_accept_or_resample(d, drafts[i], rng, ok));
+         if (!ok) return accepted;
+         ++accepted;
+     }
+-    const float* lg = target_logits((int)drafts.size());
+-    if (!lg) return -1;
+-    nc_sampling_dist(lg, V, sp, d);
++    if (!target_dist((int)drafts.size(), d)) return -1;
+     out_tokens.push_back(nc_sample_dist(d, rng));
+     return accepted;
+ }
+ 
++// Verifies a chain of deterministic drafts by speculative sampling. target_logits(i) returns the target model's
++// logits (V floats) for the position that follows drafts[0..i), for i = 0..drafts.size(), or nullptr on failure.
++// Appends the accepted drafts to out_tokens, then the replacement for the first rejected draft or, when every draft
++// was accepted, a bonus token sampled from the last position. Returns the number of accepted drafts, -1 on failure.
++template <class TargetLogitsFn>
++inline int nc_spec_verify_drafts(const std::vector<int>& drafts, int V, const NcSamplingParams& sp,
++                                 TargetLogitsFn&& target_logits, std::mt19937_64& rng, std::vector<int>& out_tokens) {
++    return nc_spec_verify_dists(drafts, [&](int i, NcSamplingDist& d) {
++        const float* lg = target_logits(i);
++        if (lg) nc_sampling_dist(lg, V, sp, d);
++        return lg != nullptr;
++    }, rng, out_tokens);
++}
++
+ }  // namespace strata::nemochonk
+diff --git a/engine/src/nemochonk/nc_unit_test.cpp b/engine/src/nemochonk/nc_unit_test.cpp
+index 1e0cc6f..132ed1b 100644
+--- a/engine/src/nemochonk/nc_unit_test.cpp
++++ b/engine/src/nemochonk/nc_unit_test.cpp
+@@ -3359,7 +3359,7 @@ static bool test_card_dispatch() {
+         cudaMemcpy(got.data(), d_g, (size_t)n * sizeof(GpuExpertGroup), cudaMemcpyDeviceToHost);
+         cudaMemcpy(tok.data(), d_tok, (size_t)n * 4, cudaMemcpyDeviceToHost);
+         cudaMemcpy(wt.data(), d_wt, (size_t)n * 4, cudaMemcpyDeviceToHost);
+-        bool same = cudaGetLastError() == cudaSuccess && bound <= n && (int)want.size() <= bound;
++        bool same = cudaGetLastError() == cudaSuccess && bound == nc_card_group_bound(c.T, c.K, c.E, c.G) && bound <= n && (int)want.size() <= bound;
+         for (size_t i = 0; same && i < want.size(); ++i) same = std::memcmp(&got[i], &want[i], sizeof(GpuExpertGroup)) == 0;
+         for (size_t i = want.size(); same && i < (size_t)bound; ++i) same = got[i].count == 0;
+         for (size_t i = 0; same && i < want_tok.size(); ++i) same = tok[i] == want_tok[i] && wt[i] == want_w[i];
+@@ -3373,18 +3373,71 @@ static bool test_card_dispatch() {
+ #endif
+ }
+ 
++// Rows of logits cut to the min_p survivors on the card: same tokens, same weights as from the full row on the host.
++static bool test_row_candidates() {
++    const int V = 262144, M = 1024;
++    std::mt19937 rng(11);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    float *d_l, *d_max, *d_val;
++    int32_t *d_cnt, *d_id;
++    cudaMalloc(&d_l, (size_t)V * 4); cudaMalloc(&d_max, 64 * 4); cudaMalloc(&d_val, (size_t)M * 4);
++    cudaMalloc(&d_cnt, 4); cudaMalloc(&d_id, (size_t)(M + 64) * 4);
++    bool ok = true;
++    int most = 0;
++    for (const float peak : {30.0f, 9.0f, 6.0f, 5.0f}) {
++        std::vector<float> l((size_t)V);
++        for (auto& x : l) x = nd(rng);
++        for (int i = 0; i < 40; ++i) l[rng() % (unsigned)V] = peak - 0.25f * (float)i;
++        l[(size_t)V - 1] = l[7] = peak;  // equal logits
++        for (const NcSamplingParams sp : {NcSamplingParams{1.0f, 1.0f, 0.005f, 0}, NcSamplingParams{0.6f, 0.95f, 0.05f, 0}, NcSamplingParams{1.0f, 0.9f, 0.01f, 20}}) {
++            cudaMemcpy(d_l, l.data(), (size_t)V * 4, cudaMemcpyHostToDevice);
++            nc_filter_logits_f32(d_l, V, sp.temp, sp.min_p, d_max, d_cnt, d_val, d_id, M, nullptr);
++            cudaDeviceSynchronize();
++            int32_t n = 0;
++            cudaMemcpy(&n, d_cnt, 4, cudaMemcpyDeviceToHost);
++            if (n < 1 || n > M) { ok = false; continue; }
++            most = std::max(most, (int)n);
++            std::vector<float> v((size_t)n);
++            std::vector<int32_t> id((size_t)n);
++            cudaMemcpy(v.data(), d_val, (size_t)n * 4, cudaMemcpyDeviceToHost);
++            cudaMemcpy(id.data(), d_id, (size_t)n * 4, cudaMemcpyDeviceToHost);
++            std::vector<std::pair<float, int>> c;
++            float mx = -1e30f;
++            for (int i = 0; i < n; ++i) { c.push_back({v[(size_t)i], id[(size_t)i]}); mx = std::max(mx, v[(size_t)i]); }
++            NcSamplingDist a, b;
++            nc_dist_from_candidates(c, mx, sp, a);
++            nc_sampling_dist(l.data(), V, sp, b);
++            if (a.ids != b.ids || a.w != b.w || a.total != b.total || a.greedy != b.greedy) {
++                std::printf("  row candidates differ: peak %.0f temp %.1f: %zu against %zu tokens\n", peak, sp.temp, a.ids.size(), b.ids.size());
++                ok = false;
++            }
++        }
++    }
++    cudaFree(d_l); cudaFree(d_max); cudaFree(d_val); cudaFree(d_cnt); cudaFree(d_id);
++    std::printf("[%s] Row candidates on the card: same distribution as from the full row (up to %d tokens)\n", ok ? "PASS/CHECK" : "FAIL", most);
++    return ok;
++}
++
+ int main(int argc, char** argv) {
+     std::setvbuf(stdout, nullptr, _IONBF, 0);
+     bool ok = true;
+     if (argc > 1 && std::string(argv[1]) == "card") {  // only the tests of --card-dispatch and the kernels it feeds
+         ok &= test_card_dispatch();
++        ok &= test_row_candidates();
+         ok &= test_grouped_gpu_vs_cpu_mxfp4();
+         ok &= test_mxfp4_tc_grouped_parity();
+         ok &= test_mxfp4_w1_grouped_non_mult16();
+         std::printf("CARD TESTS: %s\n", ok ? "PASS" : "FAIL");
+         return ok ? 0 : 1;
+     }
++    if (argc > 1 && std::string(argv[1]) == "sampling") {  // needs no card
++        ok &= test_mtp_spec_sampling_single_step();
++        ok &= test_mtp_spec_sampling_chain();
++        std::printf("SAMPLING TESTS: %s\n", ok ? "PASS" : "FAIL");
++        return ok ? 0 : 1;
++    }
+     ok &= test_card_dispatch();
++    ok &= test_row_candidates();
+     ok &= test_auto_cpu_threads();
+     ok &= test_f32_to_bf16_cpu();
+     ok &= test_mxfp4_cpu_gpu_parity();

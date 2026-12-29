@@ -1,0 +1,39 @@
+From ec98ad6d9b3997b12c36da266d1f8fd17d904834 Mon Sep 17 00:00:00 2001
+From: munhenhos <munhenhos@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:11:56 +0000
+Subject: [PATCH 3/8] serial path: 16-bit hand-off without waiting
+
+---
+ engine/src/nemochonk/nc_engine.cu | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index 16e5de3..cabded7 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -663,6 +663,7 @@ struct NcEngine::Impl {
+     struct StageLink {
+         static constexpr int PIECES = 2;          // pieces under way per boundary
+         int src = -1, dst = -1;                   // device ids
++        int next = 0;                             // piece number of the serial path (writing, short prompts)
+         void* h[PIECES] = {};                     // pinned
+         void* d_src[PIECES] = {};
+         void* d_dst[PIECES] = {};
+@@ -4996,7 +4997,16 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+             if (gi > 0) {
+                 auto& gprev = impl_->gpus[(size_t)(gi - 1)];
+                 size_t sbytes = (size_t)chunk * R * H * sizeof(float);
+-                if (impl_->p2p_pair[(size_t)gi]) {
++                if (!impl_->stage_links.empty() && impl_->stage_links[(size_t)gi - 1].s_in) {
++                    // Half the bytes, and nobody waits: the copies are queued behind the previous card's work and this
++                    // card's work behind the copies.
++                    auto& link = impl_->stage_links[(size_t)gi - 1];
++                    NC_CUDA_CHECK(cudaSetDevice(gprev.dev_id));
++                    if (!link.send(link.next, gprev.d_streams, chunk * R, H, gprev.stream, err)) return false;
++                    NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
++                    if (!link.take(link.next, g.d_streams, chunk * R, H, g.stream, err)) return false;
++                    link.next ^= 1;
++                } else if (impl_->p2p_pair[(size_t)gi]) {
+                     cudaSetDevice(gprev.dev_id);
+                     cudaStreamSynchronize(gprev.stream);
+                     cudaSetDevice(g.dev_id);

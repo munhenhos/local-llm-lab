@@ -1,0 +1,317 @@
+From 98eefa47bd6f6ab1a01675927209202ceae68ec6 Mon Sep 17 00:00:00 2001
+From: munhenhos <munhenhos@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:04:09 +0000
+Subject: [PATCH 2/8] hand-off through main memory, --layer-split
+
+---
+ engine/src/nemochonk/nc_engine.cu   | 124 +++++++++++++++++++++++++++-
+ engine/src/nemochonk/nc_engine.hpp  |   5 +-
+ engine/src/nemochonk/nc_kernels.cu  |  44 ++++++++++
+ engine/src/nemochonk/nc_kernels.cuh |   5 ++
+ engine/src/nemochonk/nc_main.cpp    |   4 +-
+ 5 files changed, 175 insertions(+), 7 deletions(-)
+
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index 15fd2df..16e5de3 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -656,6 +656,66 @@ struct NcEngine::Impl {
+     uint16_t* h_emb_stage = nullptr;       // pinned
+     uint16_t* h_prefill_emb = nullptr;     // stage 0; the final stage can use h_emb_stage concurrently for MTP
+     float*    h_streams_bridge = nullptr;  // pinned
++
++    // A card boundary without peer access: --prefill-pipeline hands the wide streams over through main memory.
++    // The source packs them on its card, copies them out on a stream of its own and queues the copy into the next
++    // card at the same time, so both PCIe links work while both cards compute.
++    struct StageLink {
++        static constexpr int PIECES = 2;          // pieces under way per boundary
++        int src = -1, dst = -1;                   // device ids
++        void* h[PIECES] = {};                     // pinned
++        void* d_src[PIECES] = {};
++        void* d_dst[PIECES] = {};
++        cudaStream_t s_out = nullptr, s_in = nullptr;
++        cudaEvent_t ev_packed[PIECES] = {}, ev_out[PIECES] = {}, ev_in[PIECES] = {}, ev_used[PIECES] = {};
++
++        // Called by the source stage once the target has taken piece number - PIECES.
++        bool send(int number, const float* streams, int rows, int H, cudaStream_t s_src, std::string& err) {
++            const int i = number % PIECES;
++            const size_t bytes = nc_handoff_bytes(rows, H);
++            NC_CUDA_CHECK(cudaStreamWaitEvent(s_src, ev_out[i], 0));
++            nc_handoff_pack(streams, d_src[i], rows, H, s_src);
++            NC_CUDA_CHECK(cudaEventRecord(ev_packed[i], s_src));
++            NC_CUDA_CHECK(cudaStreamWaitEvent(s_out, ev_packed[i], 0));
++            NC_CUDA_CHECK(cudaStreamWaitEvent(s_out, ev_in[i], 0));      // h[i] has been read by the target
++            NC_CUDA_CHECK(cudaMemcpyAsync(h[i], d_src[i], bytes, cudaMemcpyDeviceToHost, s_out));
++            NC_CUDA_CHECK(cudaEventRecord(ev_out[i], s_out));
++            NC_CUDA_CHECK(cudaSetDevice(dst));
++            NC_CUDA_CHECK(cudaStreamWaitEvent(s_in, ev_out[i], 0));
++            NC_CUDA_CHECK(cudaStreamWaitEvent(s_in, ev_used[i], 0));     // d_dst[i] has been unpacked
++            NC_CUDA_CHECK(cudaMemcpyAsync(d_dst[i], h[i], bytes, cudaMemcpyHostToDevice, s_in));
++            NC_CUDA_CHECK(cudaEventRecord(ev_in[i], s_in));
++            NC_CUDA_CHECK(cudaSetDevice(src));
++            return true;
++        }
++        // Called by the target stage once the source has sent the piece.
++        bool take(int number, float* streams, int rows, int H, cudaStream_t s_dst, std::string& err) {
++            const int i = number % PIECES;
++            NC_CUDA_CHECK(cudaStreamWaitEvent(s_dst, ev_in[i], 0));
++            nc_handoff_unpack(d_dst[i], streams, rows, H, s_dst);
++            NC_CUDA_CHECK(cudaEventRecord(ev_used[i], s_dst));
++            return true;
++        }
++        void drain() {
++            if (s_out) { cudaSetDevice(src); cudaStreamSynchronize(s_out); }
++            if (s_in)  { cudaSetDevice(dst); cudaStreamSynchronize(s_in); }
++        }
++        void free_all() {                         // the card buffers belong to GpuCtx::allocs
++            drain();
++            if (src >= 0) cudaSetDevice(src);
++            for (int i = 0; i < PIECES; ++i) {
++                for (cudaEvent_t* ev : {&ev_packed[i], &ev_out[i]}) if (*ev) { cudaEventDestroy(*ev); *ev = nullptr; }
++                if (h[i]) { cudaFreeHost(h[i]); h[i] = nullptr; }
++            }
++            if (s_out) { cudaStreamDestroy(s_out); s_out = nullptr; }
++            if (dst >= 0) cudaSetDevice(dst);
++            for (int i = 0; i < PIECES; ++i)
++                for (cudaEvent_t* ev : {&ev_in[i], &ev_used[i]}) if (*ev) { cudaEventDestroy(*ev); *ev = nullptr; }
++            if (s_in) { cudaStreamDestroy(s_in); s_in = nullptr; }
++        }
++    };
++    std::vector<StageLink> stage_links;            // [gi] = boundary between card gi and card gi + 1
++    cudaEvent_t ev_prefill_emb = nullptr;          // h_prefill_emb has been read by card 0
+     bool p2p_ok = false;
+     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
+     bool taps_dumped = false;
+@@ -3118,6 +3178,9 @@ void NcEngine::unload() {
+         impl_->mtp.moe.promo_ev = nullptr;
+     }
+     if (impl_->peer.active()) impl_->peer.free_all(impl_->gpus.empty() ? 0 : impl_->gpus[0].dev_id);
++    for (auto& link : impl_->stage_links) link.free_all();
++    impl_->stage_links.clear();
++    if (impl_->ev_prefill_emb) { cudaSetDevice(impl_->gpus[0].dev_id); cudaEventDestroy(impl_->ev_prefill_emb); impl_->ev_prefill_emb = nullptr; }
+     for (auto& g : impl_->gpus) g.free_all();
+     impl_->gpus.clear();
+     impl_->blocks.clear();
+@@ -3376,7 +3439,19 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+     placement_.expert_vram_gib.assign((size_t)n_gpus, 0.0);
+     placement_.vram_slots_per_moe.assign((size_t)n_gpus, 0);
+ 
+-    if (n_gpus == 1) {
++    if (!opts.layer_split.empty()) {
++        int cur = 0;
++        for (int i = 0; i < (int)opts.layer_split.size() && i < n_gpus; ++i) {
++            placement_.block_start[(size_t)i] = cur;
++            cur += opts.layer_split[(size_t)i];
++            placement_.block_end[(size_t)i] = cur;
++        }
++        if ((int)opts.layer_split.size() != n_gpus || cur != n_blocks ||
++            *std::min_element(opts.layer_split.begin(), opts.layer_split.end()) < 1) {
++            err = "--layer-split needs one number (1 or more) per GPU and " + std::to_string(n_blocks) + " blocks in total";
++            return false;
++        }
++    } else if (n_gpus == 1) {
+         placement_.block_start[0] = 0;
+         placement_.block_end[0]   = n_blocks;
+     } else if (n_gpus == 2 && opts.split_block > 0 && opts.split_block < n_blocks) {
+@@ -3489,11 +3564,38 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+     if (opts.prefill_pipeline) {
+         // WY diagnostics use shared host counters and CUDA events.
+         const bool wy_diagnostics = std::getenv("NCX_WY_PROF") || std::getenv("NCX_WY_CHECK");
+-        if (!impl_->p2p_ok || opts.peer_device >= 0 || opts.elastic || wy_diagnostics) {
+-            err = "--prefill-pipeline requires layer-split peer access, fixed KV and no GDP WY diagnostics";
++        if (n_gpus < 2 || opts.peer_device >= 0 || opts.elastic || wy_diagnostics) {
++            err = "--prefill-pipeline requires --gpus 2 or more, no --peer-device, fixed KV and no GDP WY diagnostics";
+             return false;
+         }
+         NC_CUDA_CHECK(cudaMallocHost(&impl_->h_prefill_emb, (size_t)Tmax * H * sizeof(uint16_t)));
++        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[0].dev_id));
++        NC_CUDA_CHECK(cudaEventCreateWithFlags(&impl_->ev_prefill_emb, cudaEventDisableTiming));
++        impl_->stage_links.resize((size_t)n_gpus - 1);
++        const size_t piece = nc_handoff_bytes(Tmax * R, H);
++        for (int gi = 0; gi + 1 < n_gpus; ++gi) {
++            if (impl_->p2p_pair[(size_t)gi + 1]) continue;
++            auto& link = impl_->stage_links[(size_t)gi];
++            auto& gs = impl_->gpus[(size_t)gi];
++            auto& gd = impl_->gpus[(size_t)gi + 1];
++            link.src = gs.dev_id;
++            link.dst = gd.dev_id;
++            NC_CUDA_CHECK(cudaSetDevice(link.src));
++            NC_CUDA_CHECK(cudaStreamCreateWithFlags(&link.s_out, cudaStreamNonBlocking));
++            for (int i = 0; i < Impl::StageLink::PIECES; ++i) {
++                NC_CUDA_CHECK(cudaMallocHost(&link.h[i], piece));
++                if (!(link.d_src[i] = gs.dev_alloc<uint8_t>(piece, err))) return false;
++                NC_CUDA_CHECK(cudaEventCreateWithFlags(&link.ev_packed[i], cudaEventDisableTiming));
++                NC_CUDA_CHECK(cudaEventCreateWithFlags(&link.ev_out[i], cudaEventDisableTiming));
++            }
++            NC_CUDA_CHECK(cudaSetDevice(link.dst));
++            NC_CUDA_CHECK(cudaStreamCreateWithFlags(&link.s_in, cudaStreamNonBlocking));
++            for (int i = 0; i < Impl::StageLink::PIECES; ++i) {
++                if (!(link.d_dst[i] = gd.dev_alloc<uint8_t>(piece, err))) return false;
++                NC_CUDA_CHECK(cudaEventCreateWithFlags(&link.ev_in[i], cudaEventDisableTiming));
++                NC_CUDA_CHECK(cudaEventCreateWithFlags(&link.ev_used[i], cudaEventDisableTiming));
++            }
++        }
+     }
+     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
+ 
+@@ -4770,7 +4872,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+ 
+     if (opts_.prefill_pipeline && T > opts_.max_chunk && !impl_->defer_final_sync) {
+         // QFN-style stage scheduling: each GPU sees chunks in order. A stage can
+-        // reuse its existing scratch as soon as the downstream copy has consumed it.
++        // reuse its existing scratch as soon as the downstream copy has consumed it
++        // (without peer access: at once, the piece waits in StageLink).
+         struct Handoff {
+             int ready = 0;
+             int copied = 0;
+@@ -4808,7 +4911,14 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+                 const int chunk = std::min(T - done, opts_.max_chunk);
+                 const bool dump_chunk = do_dump && done == 0;
+                 if (gi == 0) {
++                    NC_CUDA_CHECK(cudaEventSynchronize(impl_->ev_prefill_emb));
+                     if (!embed_chunk(g, done, chunk, impl_->h_prefill_emb, dump_chunk, err)) return false;
++                    NC_CUDA_CHECK(cudaEventRecord(impl_->ev_prefill_emb, g.stream));
++                } else if (impl_->stage_links[(size_t)gi - 1].s_in) {
++                    auto& input = handoffs[(size_t)gi - 1];
++                    if (!wait_for(input.ready, number)) return true;
++                    if (!impl_->stage_links[(size_t)gi - 1].take(number, g.d_streams, chunk * R, H, g.stream, err)) return false;
++                    publish(input.copied, number);
+                 } else {
+                     auto& input = handoffs[(size_t)gi - 1];
+                     if (!wait_for(input.ready, number)) return true;
+@@ -4825,6 +4935,11 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+                 if (!run_stage(gi, base_pos + done, chunk, dump_chunk, false, stats, err)) return false;
+                 if (gi == n_gpus - 1) {
+                     if (!finish_chunk(g, done, chunk, stats, err)) return false;
++                } else if (impl_->stage_links[(size_t)gi].s_out) {
++                    auto& output = handoffs[(size_t)gi];
++                    if (!wait_for(output.copied, number - Impl::StageLink::PIECES)) return true;
++                    if (!impl_->stage_links[(size_t)gi].send(number, g.d_streams, chunk * R, H, g.stream, err)) return false;
++                    publish(output.ready, number);
+                 } else {
+                     auto& output = handoffs[(size_t)gi];
+                     NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+@@ -4863,6 +4978,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+                 cudaSetDevice(g.dev_id);
+                 cudaStreamSynchronize(g.stream);
+             }
++            for (auto& link : impl_->stage_links) link.drain();
+         }
+         return !failed;
+     }
+diff --git a/engine/src/nemochonk/nc_engine.hpp b/engine/src/nemochonk/nc_engine.hpp
+index 5ad3fe6..f4b57c7 100644
+--- a/engine/src/nemochonk/nc_engine.hpp
++++ b/engine/src/nemochonk/nc_engine.hpp
+@@ -30,7 +30,8 @@ struct NcEngineOpts {
+     int split_block = -1;               // -1 = auto balanced split across gpu_ids
+     int max_ctx = 8192;                 // max KV context length
+     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
+-    bool prefill_pipeline = false;       // overlap prompt chunks across layer-split P2P GPUs
++    bool prefill_pipeline = false;       // overlap prompt chunks across layer-split GPUs (peer access, or through main memory)
++    std::vector<int> layer_split;        // blocks per GPU (--layer-split 6,5,5,..); empty = by free VRAM
+     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
+     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
+     int cpu_threads = 0;                // 0 = auto
+@@ -375,7 +376,7 @@ public:
+     int max_ctx() const { return opts_.max_ctx; }
+     int max_chunk() const { return opts_.max_chunk; }
+     // Bound a serving call so stop/progress and prefix checkpoints still get serviced.
+-    int prefill_window() const { return opts_.max_chunk * (opts_.prefill_pipeline ? 8 : 1); }
++    int prefill_window() const { return opts_.max_chunk * (opts_.prefill_pipeline ? 8 * std::max(1, placement_.num_gpus) : 1); }
+ 
+ private:
+     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
+diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
+index 24ff55f..92d0e84 100644
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -223,6 +223,50 @@ void nc_embed_to_wide_streams(const __nv_bfloat16* emb_rows, float* streams,
+     k_embed_to_wide_streams<<<(int)((total + 255) / 256), 256, 0, stream>>>(emb_rows, streams, T, H, R);
+ }
+ 
++// Hand-off between two cards: one row (one stream of one token) as 16-bit floats, scaled down only if it would not fit.
++// The row scales follow the rows, so a piece is rows * (H * 2 + 4) bytes.
++__global__ void k_handoff_pack(const float* __restrict__ x, __half* __restrict__ y, float* __restrict__ scale, int H) {
++    const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    const float* xr = x + (size_t)r * H;
++    __half* yr = y + (size_t)r * H;
++    __shared__ float sm[8];
++    float m = 0.0f;
++    for (int i = threadIdx.x; i < H; i += blockDim.x) m = fmaxf(m, fabsf(xr[i]));
++    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
++    if (lane == 0) sm[warp] = m;
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        float a = 0.0f;
++        for (int w = 0; w < 8; ++w) a = fmaxf(a, sm[w]);
++        const float s = (a > 60000.0f) ? a / 60000.0f : 1.0f;
++        scale[r] = s;
++        sm[0] = 1.0f / s;
++    }
++    __syncthreads();
++    const float inv = sm[0];
++    for (int i = threadIdx.x; i < H; i += blockDim.x) yr[i] = __float2half_rn(xr[i] * inv);
++}
++
++__global__ void k_handoff_unpack(const __half* __restrict__ y, const float* __restrict__ scale, float* __restrict__ x, int H) {
++    const int r = blockIdx.x;
++    const __half* yr = y + (size_t)r * H;
++    float* xr = x + (size_t)r * H;
++    const float s = scale[r];
++    for (int i = threadIdx.x; i < H; i += blockDim.x) xr[i] = __half2float(yr[i]) * s;
++}
++
++size_t nc_handoff_bytes(int rows, int H) { return (size_t)rows * ((size_t)H * sizeof(__half) + sizeof(float)); }
++
++void nc_handoff_pack(const float* streams, void* buf, int rows, int H, cudaStream_t stream) {
++    __half* y = static_cast<__half*>(buf);
++    k_handoff_pack<<<rows, 256, 0, stream>>>(streams, y, reinterpret_cast<float*>(y + (size_t)rows * H), H);
++}
++
++void nc_handoff_unpack(const void* buf, float* streams, int rows, int H, cudaStream_t stream) {
++    const __half* y = static_cast<const __half*>(buf);
++    k_handoff_unpack<<<rows, 256, 0, stream>>>(y, reinterpret_cast<const float*>(y + (size_t)rows * H), streams, H);
++}
++
+ // Fast single-pass float4 WideResidual read+RMSNorm for H%4==0 && H<=6144 && R==3 (Nano H=3072, Flash H=5632)
+ // Reads the 3 FP32 streams ONCE (2x less memory traffic!), caches up to 6 float4s in registers (0 spills!).
+ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
+diff --git a/engine/src/nemochonk/nc_kernels.cuh b/engine/src/nemochonk/nc_kernels.cuh
+index 48747e7..437cf9b 100644
+--- a/engine/src/nemochonk/nc_kernels.cuh
++++ b/engine/src/nemochonk/nc_kernels.cuh
+@@ -40,6 +40,11 @@ inline size_t nc_act_img_col_bytes(int K) noexcept {
+ void nc_embed_to_wide_streams(const __nv_bfloat16* emb_rows, float* streams,
+                               int T, int H, int R, cudaStream_t stream);
+ 
++// 16-bit hand-off of the wide streams between two cards (rows = tokens * residual streams)
++size_t nc_handoff_bytes(int rows, int H);
++void nc_handoff_pack(const float* streams, void* buf, int rows, int H, cudaStream_t stream);
++void nc_handoff_unpack(const void* buf, float* streams, int rows, int H, cudaStream_t stream);
++
+ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
+                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
+                           int T, int H, int R, float eps, cudaStream_t stream,
+diff --git a/engine/src/nemochonk/nc_main.cpp b/engine/src/nemochonk/nc_main.cpp
+index 233b5b4..d71279c 100644
+--- a/engine/src/nemochonk/nc_main.cpp
++++ b/engine/src/nemochonk/nc_main.cpp
+@@ -120,7 +120,8 @@ void print_usage() {
+         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
+         "  --ctx N                Max KV context length (default: 8192)\n"
+         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
+-        "  --prefill-pipeline 0|1 Overlap prefill chunks over layer-split P2P GPUs (default: 0)\n"
++        "  --prefill-pipeline 0|1 Overlap prefill chunks over layer-split GPUs (default: 0)\n"
++        "  --layer-split A,B,..   Blocks per GPU with --gpus 2 or more (default: by free VRAM)\n"
+         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
+         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
+         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
+@@ -794,6 +795,7 @@ int main(int argc, char** argv) {
+         else if (a == "--peer-device") opts.peer_device = std::atoi(nx().c_str());
+         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
+         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
++        else if (a == "--layer-split") opts.layer_split = parse_csv_ints(nx());
+         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
+         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
+         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));

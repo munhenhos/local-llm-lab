@@ -1,0 +1,427 @@
+From acf1c710cbb3b7ff5df811b98e082408bc2ccca9 Mon Sep 17 00:00:00 2001
+From: munhenhos <munhenhos@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:31:56 +0000
+Subject: [PATCH 4/8] expert lookup on the card for layers that sit there
+ completely (--card-dispatch)
+
+---
+ engine/src/nemochonk/nc_card_dispatch.inc | 145 ++++++++++++++++++++++
+ engine/src/nemochonk/nc_engine.cu         |  61 ++++++++-
+ engine/src/nemochonk/nc_engine.hpp        |   2 +
+ engine/src/nemochonk/nc_kernels.cu        |  27 +++-
+ engine/src/nemochonk/nc_kernels.cuh       |  17 +++
+ engine/src/nemochonk/nc_main.cpp          |   2 +
+ 6 files changed, 252 insertions(+), 2 deletions(-)
+ create mode 100644 engine/src/nemochonk/nc_card_dispatch.inc
+
+diff --git a/engine/src/nemochonk/nc_card_dispatch.inc b/engine/src/nemochonk/nc_card_dispatch.inc
+new file mode 100644
+index 0000000..28f9e08
+--- /dev/null
++++ b/engine/src/nemochonk/nc_card_dispatch.inc
+@@ -0,0 +1,145 @@
++// nc_card_dispatch.inc - routed experts chosen on the card itself, for layers whose experts all sit on one card.
++// Included at the end of nc_kernels.cu, inside namespace strata::nemochonk.
++//
++// The host route copies the router's choice and the whole latent input to host memory, waits for it, builds the work list and copies
++// that back. The latent input is only needed for experts the CPU computes. When a layer has none, the card can build the same list
++// from an expert -> slot table: nothing crosses the slot and no thread waits. The list is byte for byte the host's list
++// (groups by expert number, tokens in order), except that unused descriptors at its end have count 0.
++//
++//   k_card_one     : one token, one pointer per chosen expert
++//   k_card_few     : up to 64 (token, expert) pairs in one launch (decode with drafts)
++//   k_card_count   \
++//   k_card_layout   > any prompt chunk: count per expert, offsets and descriptors, then the tokens of each expert in order
++//   k_card_scatter /
++
++static constexpr int CARD_MAX_E = 1024;
++static constexpr int CARD_FEW   = 64;
++
++__device__ __forceinline__ GpuExpertGroup d_card_group(const NcCardExperts& x, int e, int off, int cnt) {
++    const uint8_t* p = x.pool + (size_t)x.slot_of[e] * x.stride;
++    GpuExpertGroup g;
++    g.w1_packed  = p;
++    g.w1_scale   = p + x.s1;
++    g.w2_packed  = p + x.w2;
++    g.w2_scale   = p + x.s2;
++    g.tok_offset = off;
++    g.count      = cnt;
++    return g;
++}
++
++__global__ void k_card_one(const int32_t* __restrict__ ids, const float* __restrict__ wts, NcCardExperts x,
++                           const uint8_t** __restrict__ w1, const uint8_t** __restrict__ s1,
++                           const uint8_t** __restrict__ w2, const uint8_t** __restrict__ s2,
++                           int32_t* __restrict__ tok, float* __restrict__ wt, int K) {
++    const int k = threadIdx.x;
++    if (k >= K) return;
++    const int e = ids[k];
++    const bool ok = e >= 0 && e < x.E;
++    const GpuExpertGroup g = d_card_group(x, ok ? e : 0, 0, 1);
++    w1[k]  = g.w1_packed;
++    s1[k]  = g.w1_scale;
++    w2[k]  = g.w2_packed;
++    s2[k]  = g.w2_scale;
++    tok[k] = 0;
++    wt[k]  = ok ? wts[k] : 0.0f;
++}
++
++__global__ void k_card_few(const int32_t* __restrict__ ids, const float* __restrict__ wts, NcCardExperts x,
++                           GpuExpertGroup* __restrict__ groups, int32_t* __restrict__ tok, float* __restrict__ wt, int n, int K) {
++    __shared__ int s_id[CARD_FEW];
++    __shared__ int s_first[CARD_FEW];
++    const int i = threadIdx.x;
++    int e = i < n ? ids[i] : -1;
++    if (e >= x.E) e = -1;
++    s_id[i] = e;
++    __syncthreads();
++    int first = 1, rank = 0, cnt = 0, off = 0;
++    if (e >= 0) {
++        for (int j = 0; j < n; ++j) {
++            if (s_id[j] == e) {
++                ++cnt;
++                if (j < i) { ++rank; first = 0; }
++            } else if (s_id[j] >= 0 && s_id[j] < e) {
++                ++off;
++            }
++        }
++    }
++    s_first[i] = e >= 0 ? first : 0;
++    __syncthreads();
++    int used = 0, g = 0;
++    for (int j = 0; j < n; ++j) {
++        used += s_first[j];
++        if (s_id[j] < e) g += s_first[j];
++    }
++    if (e >= 0) {
++        tok[off + rank] = i / K;
++        wt[off + rank]  = wts[i];
++        if (first) groups[g] = d_card_group(x, e, off, cnt);
++    }
++    if (i >= used && i < n) groups[i].count = 0;
++}
++
++__global__ void k_card_count(const int32_t* __restrict__ ids, int32_t* __restrict__ cnt, int n, int E) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    const int e = ids[i];
++    if (e >= 0 && e < E) atomicAdd(&cnt[e], 1);
++}
++
++__global__ void k_card_layout(const int32_t* __restrict__ cnt, NcCardExperts x, int32_t* __restrict__ off,
++                              GpuExpertGroup* __restrict__ groups, int G, int bound) {
++    __shared__ int s_tok[2][CARD_MAX_E];
++    __shared__ int s_grp[2][CARD_MAX_E];
++    const int t = threadIdx.x, P = blockDim.x;
++    for (int e = t; e < CARD_MAX_E; e += P) {
++        const int c = e < x.E ? cnt[e] : 0;
++        s_tok[0][e] = c;
++        s_grp[0][e] = (c + G - 1) / G;
++    }
++    __syncthreads();
++    int s = 0;
++    for (int d = 1; d < CARD_MAX_E; d <<= 1) {  // running sums, doubling the distance
++        for (int e = t; e < CARD_MAX_E; e += P) {
++            s_tok[s ^ 1][e] = s_tok[s][e] + (e >= d ? s_tok[s][e - d] : 0);
++            s_grp[s ^ 1][e] = s_grp[s][e] + (e >= d ? s_grp[s][e - d] : 0);
++        }
++        __syncthreads();
++        s ^= 1;
++    }
++    for (int e = t; e < x.E; e += P) {
++        const int c = cnt[e];
++        const int o = s_tok[s][e] - c;
++        const int g = s_grp[s][e] - (c + G - 1) / G;
++        off[e] = o;
++        for (int j = 0; j * G < c; ++j) groups[g + j] = d_card_group(x, e, o + j * G, min(G, c - j * G));
++    }
++    const int used = s_grp[s][CARD_MAX_E - 1];
++    for (int g = t; g < bound; g += P) {
++        if (g >= used) groups[g].count = 0;
++    }
++}
++
++__global__ void k_card_scatter(const int32_t* __restrict__ ids, const float* __restrict__ wts,
++                               const int32_t* __restrict__ cnt, const int32_t* __restrict__ off,
++                               int32_t* __restrict__ tok, float* __restrict__ wt, int n, int K) {
++    const int e = blockIdx.x, c = cnt[e];  // one block per expert, 4 warps read 128 pairs at a time
++    if (c == 0) return;
++    __shared__ int s_hits[4];
++    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, base = off[e];
++    for (int i0 = 0, done = 0; i0 < n && done < c; i0 += 128) {
++        const int i = i0 + threadIdx.x;
++        const bool hit = i < n && ids[i] == e;
++        const uint32_t m = __ballot_sync(0xFFFFFFFFu, hit);
++        if (lane == 0) s_hits[wid] = __popc(m);
++        __syncthreads();
++        int before = done;
++        for (int q = 0; q < wid; ++q) before += s_hits[q];
++        if (hit) {
++            const int p = base + before + __popc(m & ((1u << lane) - 1u));
++            tok[p] = i / K;
++            wt[p]  = wts[i];
++        }
++        done += s_hits[0] + s_hits[1] + s_hits[2] + s_hits[3];
++        __syncthreads();  // the next round rewrites s_hits
++    }
++}
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index cabded7..8173cf2 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -171,6 +171,7 @@ struct MoeLayerWeights {
+     std::vector<int> peer_slot_to_expert;
+ 
+     std::vector<int> expert_to_slot;
++    int32_t* d_slot_of = nullptr;  // expert_to_slot on the card, when every expert has a slot there (--card-dispatch)
+     std::vector<int> slot_to_expert;
+     std::vector<uint64_t> slot_last_use;
+     std::vector<uint32_t> expert_hits;
+@@ -196,6 +197,10 @@ struct MoeLayerWeights {
+     const uint8_t* gpu_w1_s(int slot, const ExpertBytes& eb) const { return gpu_w1_p(slot, eb) + eb.w1_packed; }
+     const uint8_t* gpu_w2_p(int slot, const ExpertBytes& eb) const { return gpu_w1_s(slot, eb) + eb.w1_scale; }
+     const uint8_t* gpu_w2_s(int slot, const ExpertBytes& eb) const { return gpu_w2_p(slot, eb) + eb.w2_packed; }
++    NcCardExperts card_experts(int E) const {
++        return {d_expert_pool, d_slot_of, eb.total(), eb.w1_packed, eb.w1_packed + eb.w1_scale,
++                eb.w1_packed + eb.w1_scale + eb.w2_packed, E};
++    }
+ 
+     uint8_t* peer_slot_base(int slot, const ExpertBytes& eb) const { return d_peer_expert_pool + (size_t)slot * eb.total(); }
+     const uint8_t* peer_w1_p(int slot, const ExpertBytes& eb) const { return peer_slot_base(slot, eb); }
+@@ -290,6 +295,8 @@ struct GpuCtx {
+     void* d_cublas_ws = nullptr;
+     std::vector<void*> allocs;
+ 
++    int card_groups = 0;  // descriptors to launch for the list the card wrote last (--card-dispatch)
++
+     // Each stage builds its own routing lists while other stages are running.
+     std::vector<std::vector<std::pair<int, float>>> gpu_buckets, peer_buckets, cpu_buckets;
+ 
+@@ -386,6 +393,8 @@ struct GpuCtx {
+     int32_t*        d_task_tok = nullptr;
+     float*          d_task_wt = nullptr;
+     GpuExpertGroup* d_groups = nullptr;
++    int32_t* d_card_cnt = nullptr;  // tokens per expert and their offsets (--card-dispatch)
++    int32_t* d_card_off = nullptr;
+ 
+     int32_t* h_topk_ids = nullptr;
+     float*   h_topk_wts = nullptr;
+@@ -2354,6 +2363,13 @@ struct NcEngine::Impl {
+         }
+     }
+ 
++    // Most tokens per group: 64 with the tensor-core kernels, 8 (4 for a wide latent) without
++    static int max_group(const GpuCtx& g, const MoeLayerWeights& m, const NcConfig& cfg, int T) {
++        const bool tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
++                               (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
++        return (T >= 32 && nc_tc_ok(g.sm_version) && tc_shape) ? 64 : (cfg.expert_latent_dim > 1024) ? 4 : 8;
++    }
++
+     // Phase 1 (100% async, ZERO host sync!): queue router + latent down_proj + D2H copies + ev_router
+     void queue_moe_router(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
+                           const __nv_bfloat16* shortcut_in, int T,
+@@ -2365,6 +2381,23 @@ struct NcEngine::Impl {
+         // Host-side; inside a --cuda-graph capture the caller commits before the graph launch (a capture may not query events).
+         if (!capturing) commit_moe_promotions(m);
+ 
++#if !defined(STRATA_USE_HIP)
++        if (m.d_slot_of) {  // all experts are here: the card writes its own work list, sync_and_dispatch_moe has nothing to wait for
++            nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
++            nc_moe_router_topk(g.d_router_logits, m.router_biases, g.d_topk_ids, g.d_topk_wts,
++                               T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
++            nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream, shortcut_q8, g.d_act_q8, g.fp8_deq_elems);
++            if (T == 1) {
++                nc_card_tasks(g.d_topk_ids, g.d_topk_wts, m.card_experts(E), g.d_w1_ptrs, g.d_s1_ptrs, g.d_w2_ptrs, g.d_s2_ptrs,
++                              g.d_task_tok, g.d_task_wt, K, g.stream);
++            } else {
++                g.card_groups = nc_card_groups(g.d_topk_ids, g.d_topk_wts, m.card_experts(E), g.d_card_cnt, g.d_card_off, g.d_groups,
++                                               g.d_task_tok, g.d_task_wt, T, K, max_group(g, m, cfg, T), g.stream);
++            }
++            cudaMemsetAsync(g.d_latent_accum, 0, (size_t)T * L * sizeof(float), g.stream);
++            return;
++        }
++#endif
+         const bool single_d2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && K <= GpuTaskPacket::MAX_K && g.d_router_d2h != nullptr);
+         const size_t ids_b = single_d2h ? single_d2h_ids_bytes(T, K) : 0u;
+         const size_t wts_b = single_d2h ? single_d2h_wts_bytes(T, K) : 0u;
+@@ -2415,6 +2448,15 @@ struct NcEngine::Impl {
+         const int E = cfg.num_experts;
+         const int K = cfg.num_experts_per_tok;
+ 
++        if (m.d_slot_of) {
++            plan.use_grouped_gpu = (T > 1);
++            plan.n_gpu_tasks = T * K;
++            plan.n_gpu_groups = (T > 1) ? g.card_groups : 0;
++            plan.use_task_pkt = plan.use_group_pkt = false;
++            stats.total_expert_lookups += (uint64_t)T * K;
++            stats.vram_expert_hits += (uint64_t)T * K;
++            return;
++        }
+         cudaEventSynchronize(g.ev_router);
+ 
+         plan.cpu_groups.clear();
+@@ -2622,7 +2664,7 @@ struct NcEngine::Impl {
+             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
+                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
+             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
+-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
++            const size_t max_gpu_g  = (size_t)max_group(g, m, cfg, T);
+             const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+ 
+             GpuGroupPacket* hgp = nullptr;
+@@ -3670,6 +3712,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         if (!(g.d_task_tok = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
+         if (!(g.d_task_wt  = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
+         if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax * K, err))) return false;
++        if (!(g.d_card_cnt = g.dev_alloc<int32_t>((size_t)cfg_.num_experts, err))) return false;
++        if (!(g.d_card_off = g.dev_alloc<int32_t>((size_t)cfg_.num_experts, err))) return false;
+         if (impl_->is_gguf) {
+             const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
+             if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
+@@ -4234,6 +4278,19 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+             total_ram_bytes += mp->host_arena_bytes;
+             placement_.expert_vram_gib[(size_t)gi] += (double)((size_t)mp->vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
+             placement_.peer_expert_vram_gib += (double)((size_t)mp->peer_vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
++#if !defined(STRATA_USE_HIP)
++            bool all_here = opts.card_dispatch && !opts.elastic && !mp->is_kquant && cfg_.num_experts <= NC_CARD_MAX_EXPERTS &&
++                            (int)mp->expert_to_slot.size() == cfg_.num_experts && (int)mp->slices.size() == cfg_.num_experts;
++            for (int e = 0; all_here && e < cfg_.num_experts; ++e) {
++                all_here = mp->expert_to_slot[(size_t)e] >= 0 && mp->slices[(size_t)e].fmt == ExpertFmt::MXFP4;
++            }
++            if (all_here) {
++                const std::vector<int32_t> slot_of(mp->expert_to_slot.begin(), mp->expert_to_slot.end());
++                if (!(mp->d_slot_of = g.dev_alloc<int32_t>(slot_of.size(), err))) return false;
++                NC_CUDA_CHECK(cudaMemcpy(mp->d_slot_of, slot_of.data(), slot_of.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
++                ++placement_.card_dispatch_layers;
++            }
++#endif
+         }
+     }
+     placement_.total_vram_experts = total_vram_exp;
+@@ -4340,6 +4397,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+                          placement_.peer_slots_per_moe, cfg_.num_experts,
+                          100.0 * placement_.peer_slots_per_moe / cfg_.num_experts);
+         }
++        std::fprintf(stderr, "[nc]   Expert layers that pick their experts on the card: %d/%d\n",
++                     placement_.card_dispatch_layers, cfg_.num_moe_layers + (int)impl_->mtp.loaded);
+         std::fprintf(stderr, "[nc]   Total VRAM experts: %d/%d (%.1f%%, peer=%d) | Host RAM experts: %.2f GiB\n",
+                      total_vram_exp + total_peer_exp, total_moe_exp,
+                      100.0 * (total_vram_exp + total_peer_exp) / total_moe_exp,
+diff --git a/engine/src/nemochonk/nc_engine.hpp b/engine/src/nemochonk/nc_engine.hpp
+index f4b57c7..f628b2d 100644
+--- a/engine/src/nemochonk/nc_engine.hpp
++++ b/engine/src/nemochonk/nc_engine.hpp
+@@ -32,6 +32,7 @@ struct NcEngineOpts {
+     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
+     bool prefill_pipeline = false;       // overlap prompt chunks across layer-split GPUs (peer access, or through main memory)
+     std::vector<int> layer_split;        // blocks per GPU (--layer-split 6,5,5,..); empty = by free VRAM
++    bool card_dispatch = true;           // --card-dispatch 0|1: layers with all experts on their card pick them there, without the host
+     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
+     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
+     int cpu_threads = 0;                // 0 = auto
+@@ -90,6 +91,7 @@ struct NcPlacementSummary {
+     double expert_ram_gib = 0.0;
+     int total_vram_experts = 0;
+     int total_moe_experts = 0;
++    int card_dispatch_layers = 0;      // expert layers that never wait for the host
+     int peer_device = -1;
+     double peer_expert_vram_gib = 0.0;
+     int peer_slots_per_moe = 0;
+diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
+index 92d0e84..ac2ff0e 100644
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -4207,6 +4207,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
+     const int sub_lane = threadIdx.x & 7;
+     const int row      = blockIdx.x * 16 + sub_wid;
+     const int cnt      = grp.count;
++    if (cnt <= 0) return;
+ 
+     __shared__ int32_t s_toks[8];
+     if (threadIdx.x < cnt) s_toks[threadIdx.x] = group_tok_ids[grp.tok_offset + threadIdx.x];
+@@ -4298,7 +4299,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
+     const int lane = threadIdx.x & 31;
+     const int row  = blockIdx.x * 4 + wid;
+     const int cnt  = grp.count;
+-    if (row >= latent_dim) return;
++    if (row >= latent_dim || cnt <= 0) return;
+ 
+     const int n_blocks = inter_dim >> 5;
+     const uint4* wp = reinterpret_cast<const uint4*>(grp.w2_packed + (int64_t)row * (inter_dim >> 1));
+@@ -5337,4 +5338,28 @@ void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, si
+ 
+ #include "nc_trunk_fused.inc"
+ 
++#if !defined(STRATA_USE_HIP)
++#include "nc_card_dispatch.inc"
++
++void nc_card_tasks(const int32_t* ids, const float* wts, const NcCardExperts& x, const uint8_t** w1, const uint8_t** s1,
++                   const uint8_t** w2, const uint8_t** s2, int32_t* tok, float* wt, int K, cudaStream_t stream) {
++    k_card_one<<<1, 32, 0, stream>>>(ids, wts, x, w1, s1, w2, s2, tok, wt, K);
++}
++
++int nc_card_groups(const int32_t* ids, const float* wts, const NcCardExperts& x, int32_t* cnt, int32_t* off, GpuExpertGroup* groups,
++                   int32_t* tok, float* wt, int T, int K, int G, cudaStream_t stream) {
++    const int n = T * K;
++    if (n <= CARD_FEW && T <= G) {  // a token names an expert once, so no expert needs a second group
++        k_card_few<<<1, CARD_FEW, 0, stream>>>(ids, wts, x, groups, tok, wt, n, K);
++        return n;
++    }
++    const int bound = std::min(n, x.E + n / G);
++    cudaMemsetAsync(cnt, 0, (size_t)x.E * sizeof(int32_t), stream);
++    k_card_count<<<(n + 255) / 256, 256, 0, stream>>>(ids, cnt, n, x.E);
++    k_card_layout<<<1, 512, 0, stream>>>(cnt, x, off, groups, G, bound);
++    k_card_scatter<<<x.E, 128, 0, stream>>>(ids, wts, cnt, off, tok, wt, n, K);
++    return bound;
++}
++#endif
++
+ }  // namespace strata::nemochonk
+diff --git a/engine/src/nemochonk/nc_kernels.cuh b/engine/src/nemochonk/nc_kernels.cuh
+index 437cf9b..902a839 100644
+--- a/engine/src/nemochonk/nc_kernels.cuh
++++ b/engine/src/nemochonk/nc_kernels.cuh
+@@ -304,6 +304,23 @@ struct GpuExpertGroup {
+     int32_t count;        // 1..8 tokens in this group
+ };
+ 
++// Experts of one layer that all sit on one card: the card looks up the chosen ones itself (nc_card_dispatch.inc).
++struct NcCardExperts {
++    const uint8_t* pool;     // slot 0
++    const int32_t* slot_of;  // expert -> slot, on the card
++    size_t stride;           // bytes per slot
++    size_t s1, w2, s2;       // offsets inside a slot (w1 at 0)
++    int E;                   // experts (1024 at most)
++};
++constexpr int NC_CARD_MAX_EXPERTS = 1024;
++// One token: the pointer lists of nc_mxfp4_experts_gpu_batched, K tasks.
++void nc_card_tasks(const int32_t* ids, const float* wts, const NcCardExperts& x, const uint8_t** w1, const uint8_t** s1,
++                   const uint8_t** w2, const uint8_t** s2, int32_t* tok, float* wt, int K, cudaStream_t stream);
++// T tokens: the groups of nc_mxfp4_experts_gpu_grouped with at most G tokens each. Returns how many descriptors to launch
++// (unused ones at the end have count 0). cnt and off hold one number per expert.
++int nc_card_groups(const int32_t* ids, const float* wts, const NcCardExperts& x, int32_t* cnt, int32_t* off, GpuExpertGroup* groups,
++                   int32_t* tok, float* wt, int T, int K, int G, cudaStream_t stream);
++
+ void nc_mxfp4_w1_act_grouped(
+     const __nv_bfloat16* latent_in,
+     const GpuExpertGroup* d_groups, int n_groups,
+diff --git a/engine/src/nemochonk/nc_main.cpp b/engine/src/nemochonk/nc_main.cpp
+index d71279c..1592442 100644
+--- a/engine/src/nemochonk/nc_main.cpp
++++ b/engine/src/nemochonk/nc_main.cpp
+@@ -122,6 +122,7 @@ void print_usage() {
+         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
+         "  --prefill-pipeline 0|1 Overlap prefill chunks over layer-split GPUs (default: 0)\n"
+         "  --layer-split A,B,..   Blocks per GPU with --gpus 2 or more (default: by free VRAM)\n"
++        "  --card-dispatch 0|1    Layers with all experts on their GPU pick them there, without the host (default: 1)\n"
+         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
+         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
+         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
+@@ -796,6 +797,7 @@ int main(int argc, char** argv) {
+         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
+         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
+         else if (a == "--layer-split") opts.layer_split = parse_csv_ints(nx());
++        else if (a == "--card-dispatch") opts.card_dispatch = std::atoi(nx().c_str()) != 0;
+         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
+         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
+         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));

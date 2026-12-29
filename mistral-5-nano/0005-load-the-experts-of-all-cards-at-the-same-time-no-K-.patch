@@ -1,0 +1,242 @@
+From e2830bfa1932bad4bc520514e49d4b6ef4347ada Mon Sep 17 00:00:00 2001
+From: munhenhos <munhenhos@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:32:46 +0000
+Subject: [PATCH 5/8] load the experts of all cards at the same time; no
+ K-quant scratch without K-quant experts; test for --card-dispatch
+
+---
+ engine/src/nemochonk/nc_engine.cu     |  67 ++++++++++++++---
+ engine/src/nemochonk/nc_unit_test.cpp | 102 +++++++++++++++++++++++++-
+ 2 files changed, 157 insertions(+), 12 deletions(-)
+
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index 8173cf2..b2d10e0 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -3641,6 +3641,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         }
+     }
+     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
++    bool kquant_experts = false;  // their activation images need scratch that MXFP4 experts do not
++    for (const NcGgufDir* src : {&impl_->gguf, &impl_->mtp_gguf}) {
++        for (const auto& kv : src->tensors()) {
++            kquant_experts = kquant_experts || (kv.first.find("_exps.") != std::string::npos && nc_qtype_is_kquant(kv.second.qtype));
++        }
++    }
+ 
+     for (int gi = 0; gi < n_gpus; ++gi) {
+         auto& g = impl_->gpus[(size_t)gi];
+@@ -3717,9 +3723,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         if (impl_->is_gguf) {
+             const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
+             if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
+-            if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
+-            if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
+-            if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
++            if (kquant_experts) {
++                if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
++                if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
++                if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
++            }
+         }
+ 
+         NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_ids, (size_t)Tmax * K * sizeof(int32_t)));
+@@ -4200,6 +4208,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+     int total_peer_exp = 0;
+     int total_moe_exp = cfg_.num_moe_layers * cfg_.num_experts + (impl_->mtp.loaded ? cfg_.num_experts : 0);
+     std::vector<int> blk_moe_idx(impl_->blocks.size(), -1);
++    struct ExpertLoad {
++        MoeLayerWeights* mp;
++        int gi;
++        int slots;
++        const uint64_t* hot;
++        bool ok;
++        std::string err;
++    };
++    std::vector<ExpertLoad> expert_loads;
+     {
+         int mi = 0;
+         for (size_t b = 0; b < impl_->blocks.size(); ++b) {
+@@ -4259,17 +4276,45 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         }
+         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
+         for (auto& pr : gpu_moes) {
+-            MoeLayerWeights* mp = pr.first;
+             const int mi = pr.second;
+             const uint64_t* hot_ptr = (placement_.eprof_loaded && mi >= 0 && mi < cfg_.num_moe_layers)
+                 ? (impl_->eprof_counts.data() + (size_t)mi * cfg_.num_experts) : nullptr;
+-            const bool use_gguf_exp = (mp->gguf_src != nullptr);
+-            PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
+-            int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
+-            bool ok = use_gguf_exp
+-                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
+-                : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
+-            if (!ok) return false;
++            expert_loads.push_back({pr.first, gi, slots_per_layer, hot_ptr, false, {}});
++        }
++    }
++
++    // One thread per GPU: on narrow links a card takes its experts slower than the disk delivers them.
++    auto load_card_experts = [&](int gi) {
++        auto& g = impl_->gpus[(size_t)gi];
++        cudaSetDevice(g.dev_id);
++        PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
++        const int peer_sl_arg = peer_arg ? peer_slots_per_layer : 0;
++        for (auto& l : expert_loads) {
++            if (l.gi != gi) continue;
++            l.ok = l.mp->gguf_src != nullptr
++                ? impl_->gguf_load_moe_experts_placed(g, *l.mp, cfg_, l.slots, opts.promote_thresh, l.err, peer_arg, peer_sl_arg, l.hot)
++                : impl_->load_moe_experts_placed(g, *l.mp, cfg_, l.slots, opts.promote_thresh, l.err, peer_arg, peer_sl_arg, l.hot);
++            if (!l.ok) return;
++        }
++    };
++    if (impl_->is_gguf && n_gpus > 1) {
++        std::vector<std::thread> cards;
++        for (int gi = 0; gi < n_gpus; ++gi) cards.emplace_back(load_card_experts, gi);
++        for (auto& c : cards) c.join();
++    } else {
++        for (int gi = 0; gi < n_gpus; ++gi) load_card_experts(gi);
++    }
++    for (const auto& l : expert_loads) {
++        if (!l.ok && !l.err.empty()) { err = l.err; return false; }
++    }
++
++    for (const auto& l : expert_loads) {
++        const int gi = l.gi;
++        auto& g = impl_->gpus[(size_t)gi];
++        MoeLayerWeights* mp = l.mp;
++        if (!l.ok) { err = "expert load failed on GPU " + std::to_string(g.dev_id); return false; }
++        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
++        {
+             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
+                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));
+             }
+diff --git a/engine/src/nemochonk/nc_unit_test.cpp b/engine/src/nemochonk/nc_unit_test.cpp
+index b7bb817..1e0cc6f 100644
+--- a/engine/src/nemochonk/nc_unit_test.cpp
++++ b/engine/src/nemochonk/nc_unit_test.cpp
+@@ -12,6 +12,7 @@
+ #include "ncx/ncx_prefill_clamp.hpp"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <limits>
+ #include <cstdio>
+@@ -19,6 +20,7 @@
+ #include <functional>
+ #include <random>
+ #include <set>
++#include <string>
+ #include <vector>
+ 
+ using namespace strata::nemochonk;
+@@ -3282,9 +3284,107 @@ static bool test_gdp_recurrence_block_11642() {
+     return ok;
+ }
+ 
+-int main() {
++// --card-dispatch: the work list the card writes must be byte for byte the list the host route builds.
++static bool test_card_dispatch() {
++#if defined(STRATA_USE_HIP)
++    std::printf("[PASS/CHECK] Card dispatch: skipped on HIP\n");
++    return true;
++#else
++    struct Case { int T, K, E, G; bool bad_ids; };
++    const Case cases[] = {{2, 10, 512, 8, false}, {4, 10, 512, 8, true},  {6, 10, 512, 8, false}, {5, 4, 512, 4, false},   {7, 10, 512, 8, false},
++                          {31, 10, 64, 8, true},  {32, 10, 512, 64, false}, {200, 10, 128, 64, true}, {512, 10, 512, 64, false}, {2048, 10, 1024, 64, false}};
++    std::mt19937 rng(7);
++    bool ok = true;
++    int done = 0;
++    double few_us = 0.0, chunk_us = 0.0;
++    for (const auto& c : cases) {
++        const int n = c.T * c.K;
++        std::vector<int32_t> ids((size_t)n), slot((size_t)c.E);
++        std::vector<float> w((size_t)n);
++        for (int e = 0; e < c.E; ++e) slot[(size_t)e] = e;
++        std::shuffle(slot.begin(), slot.end(), rng);
++        for (int t = 0; t < c.T; ++t) {
++            std::set<int> s;
++            while ((int)s.size() < c.K) {
++                const double x = (double)(rng() >> 2) / (double)(1u << 30);
++                s.insert(std::min(c.E - 1, (int)(x * x * c.E)));
++            }
++            std::vector<int> v(s.begin(), s.end());
++            std::shuffle(v.begin(), v.end(), rng);
++            for (int k = 0; k < c.K; ++k) {
++                ids[(size_t)(t * c.K + k)] = v[(size_t)k];
++                w[(size_t)(t * c.K + k)] = 0.001f * (float)(rng() % 1000);
++            }
++        }
++        if (c.bad_ids) for (int q = 0; q < 5; ++q) ids[rng() % (unsigned)n] = (rng() & 1u) ? -1 : c.E + 3;
++        const uint8_t* pool = reinterpret_cast<const uint8_t*>((uintptr_t)0x100000);
++        std::vector<GpuExpertGroup> want;
++        std::vector<int32_t> want_tok;
++        std::vector<float> want_w;
++        const size_t stride = 3342336, s1 = 1572864, w2 = 1671168, s2 = 3244032;
++        for (int e = 0; e < c.E; ++e) {
++            std::vector<int> at;
++            for (int i = 0; i < n; ++i) if (ids[(size_t)i] == e) at.push_back(i);
++            for (size_t i = 0; i < at.size(); i += (size_t)c.G) {
++                const int m = (int)std::min<size_t>((size_t)c.G, at.size() - i);
++                const uint8_t* p = pool + (size_t)slot[(size_t)e] * stride;
++                want.push_back(GpuExpertGroup{p, p + s1, p + w2, p + s2, (int32_t)want_tok.size(), m});
++                for (int j = 0; j < m; ++j) {
++                    want_tok.push_back(at[i + (size_t)j] / c.K);
++                    want_w.push_back(w[(size_t)at[i + (size_t)j]]);
++                }
++            }
++        }
++        int32_t *d_ids, *d_slot, *d_cnt, *d_off, *d_tok;
++        float *d_w, *d_wt;
++        GpuExpertGroup* d_g;
++        cudaMalloc(&d_ids, (size_t)n * 4); cudaMalloc(&d_slot, (size_t)c.E * 4); cudaMalloc(&d_cnt, (size_t)c.E * 4);
++        cudaMalloc(&d_off, (size_t)c.E * 4); cudaMalloc(&d_tok, (size_t)n * 4); cudaMalloc(&d_w, (size_t)n * 4);
++        cudaMalloc(&d_wt, (size_t)n * 4); cudaMalloc(&d_g, (size_t)n * sizeof(GpuExpertGroup));
++        cudaMemcpy(d_ids, ids.data(), (size_t)n * 4, cudaMemcpyHostToDevice);
++        cudaMemcpy(d_slot, slot.data(), (size_t)c.E * 4, cudaMemcpyHostToDevice);
++        cudaMemcpy(d_w, w.data(), (size_t)n * 4, cudaMemcpyHostToDevice);
++        const NcCardExperts x{pool, d_slot, stride, s1, w2, s2, c.E};
++        const int bound = nc_card_groups(d_ids, d_w, x, d_cnt, d_off, d_g, d_tok, d_wt, c.T, c.K, c.G, nullptr);
++        cudaDeviceSynchronize();
++        const auto t0 = std::chrono::steady_clock::now();
++        for (int it = 0; it < 50; ++it) nc_card_groups(d_ids, d_w, x, d_cnt, d_off, d_g, d_tok, d_wt, c.T, c.K, c.G, nullptr);
++        cudaDeviceSynchronize();
++        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 50.0;
++        if (c.T == 4) few_us = us;
++        if (c.T == 512) chunk_us = us;
++        std::vector<GpuExpertGroup> got((size_t)n);
++        std::vector<int32_t> tok((size_t)n);
++        std::vector<float> wt((size_t)n);
++        cudaMemcpy(got.data(), d_g, (size_t)n * sizeof(GpuExpertGroup), cudaMemcpyDeviceToHost);
++        cudaMemcpy(tok.data(), d_tok, (size_t)n * 4, cudaMemcpyDeviceToHost);
++        cudaMemcpy(wt.data(), d_wt, (size_t)n * 4, cudaMemcpyDeviceToHost);
++        bool same = cudaGetLastError() == cudaSuccess && bound <= n && (int)want.size() <= bound;
++        for (size_t i = 0; same && i < want.size(); ++i) same = std::memcmp(&got[i], &want[i], sizeof(GpuExpertGroup)) == 0;
++        for (size_t i = want.size(); same && i < (size_t)bound; ++i) same = got[i].count == 0;
++        for (size_t i = 0; same && i < want_tok.size(); ++i) same = tok[i] == want_tok[i] && wt[i] == want_w[i];
++        if (!same) std::printf("  card dispatch differs: T=%d K=%d E=%d G=%d (%zu groups, bound %d)\n", c.T, c.K, c.E, c.G, want.size(), bound);
++        ok = ok && same;
++        ++done;
++        cudaFree(d_ids); cudaFree(d_slot); cudaFree(d_cnt); cudaFree(d_off); cudaFree(d_tok); cudaFree(d_w); cudaFree(d_wt); cudaFree(d_g);
++    }
++    std::printf("[%s] Card dispatch: %d lists equal to the host's | 4 tokens %.1f us, 512 tokens %.1f us\n", ok ? "PASS/CHECK" : "FAIL", done, few_us, chunk_us);
++    return ok;
++#endif
++}
++
++int main(int argc, char** argv) {
+     std::setvbuf(stdout, nullptr, _IONBF, 0);
+     bool ok = true;
++    if (argc > 1 && std::string(argv[1]) == "card") {  // only the tests of --card-dispatch and the kernels it feeds
++        ok &= test_card_dispatch();
++        ok &= test_grouped_gpu_vs_cpu_mxfp4();
++        ok &= test_mxfp4_tc_grouped_parity();
++        ok &= test_mxfp4_w1_grouped_non_mult16();
++        std::printf("CARD TESTS: %s\n", ok ? "PASS" : "FAIL");
++        return ok ? 0 : 1;
++    }
++    ok &= test_card_dispatch();
+     ok &= test_auto_cpu_threads();
+     ok &= test_f32_to_bf16_cpu();
+     ok &= test_mxfp4_cpu_gpu_parity();
