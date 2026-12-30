@@ -1,0 +1,2752 @@
+From 13be8e52435951b3838296645fd8340cd23a70d6 Mon Sep 17 00:00:00 2001
+From: munhenhos <38038674+munhenhos@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:58:11 +0000
+Subject: [PATCH 09/10] --parallel N: several conversations at the same time
+ over several cards
+
+The server answered one request after the other, while most cards of the line had nothing to do.  Now every conversation has a
+seat: its own context, recurrent states, drafter context and checkpoints.  A new request takes the seat that knows most of its
+prompt, a quarter at least, otherwise the one that has been idle longest.
+
+- the seats that write share the line of cards: every token is a pass of its own, and the passes of all seats run through the
+  cards one behind the other.  A seat that writes alone fills the line with drafts, several fill it with certain tokens and few
+  drafts, because a draft can be wrong and a certain token cannot
+- one request at a time reads its prompt, in pieces of --chunk tokens, with working buffers and streams of its own; the streams
+  of the writers go first
+- the rows of recurrent states to go back to after a wrong draft belong to all seats
+- pictures (--mmproj) are encoded before their request takes a seat, one at a time, on the card with the most free memory
+- GET /slots, and /props with the model's name, in llama-server's form
+- needs a GGUF model, --gpus 3 or more, --mtp 1, --draft-line and --card-dispatch 1; without --elastic, --peer-device and --lookup
+- test: the rows several seats share
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ engine/src/nemochonk/nc_engine.cu         | 620 ++++++++++-------
+ engine/src/nemochonk/nc_engine.hpp        |  43 ++
+ engine/src/nemochonk/nc_http_server.hpp   | 166 +++--
+ engine/src/nemochonk/nc_kernels.cuh       |   2 +
+ engine/src/nemochonk/nc_kquant_kernels.cu |  36 +-
+ engine/src/nemochonk/nc_line.inc          |  36 +-
+ engine/src/nemochonk/nc_main.cpp          |  12 +
+ engine/src/nemochonk/nc_seats.hpp         | 207 ++++++
+ engine/src/nemochonk/nc_seats.inc         | 795 ++++++++++++++++++++++
+ engine/src/nemochonk/nc_unit_test.cpp     |  43 ++
+ 10 files changed, 1640 insertions(+), 320 deletions(-)
+ create mode 100644 engine/src/nemochonk/nc_seats.hpp
+ create mode 100644 engine/src/nemochonk/nc_seats.inc
+
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index f00da3d..5c59334 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -3,6 +3,7 @@
+ // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
+ #include "nc_engine.hpp"
+ #include "nc_line.hpp"
++#include "nc_seats.hpp"
+ #include "nc_elastic.hpp"
+ #define NC_MMPROJ_STB_IMPL
+ #include "nc_mmproj.hpp"
+@@ -298,7 +299,20 @@ struct GpuCtx {
+     cublasHandle_t cublas = nullptr;
+     void* d_cublas_ws = nullptr;
+     std::vector<void*> allocs;
+-
++    // --parallel: many buffers out of one block (dev_alloc takes the next bytes of it while `arena` is set; without a base it only counts)
++    struct Arena {
++        uint8_t* base = nullptr;
++        size_t at = 0, top = 0;
++        void* take(size_t bytes) {
++            at = (at + 255) & ~(size_t)255;
++            void* p = base ? base + at : reinterpret_cast<void*>((uintptr_t)256);
++            at += bytes;
++            top = std::max(top, at);
++            return p;
++        }
++    };
++    Arena* arena = nullptr;
++    bool   keep_hist = false;                // every token leaves its states behind in the history row it is given (--parallel)
+ 
+     // Each stage builds its own routing lists while other stages are running.
+     std::vector<std::vector<std::pair<int, float>>> gpu_buckets, peer_buckets, cpu_buckets;
+@@ -320,6 +334,8 @@ struct GpuCtx {
+     uint8_t*       d_moe_inter_q8 = nullptr; // MoE intermediate Q8_1 scratch
+     size_t max_fp8_elems = 0;
+     size_t max_deq_elems = 0;
++    size_t max_unpack_elems = 0;             // the same without matrices that are multiplied straight from their packed form
++    bool   float_linears = false;            // F32 / F16 matrices, which want scratch for whole pieces
+     size_t max_linear_elems = 0;
+     size_t max_linear_io = 0;
+ 
+@@ -468,6 +484,7 @@ struct GpuCtx {
+ 
+     template <typename T>
+     T* dev_alloc(size_t count, std::string& err) {
++        if (arena) return static_cast<T*>(arena->take(count * sizeof(T)));
+         void* p = nullptr;
+         cudaError_t e = cudaMalloc(&p, count * sizeof(T));
+         if (e != cudaSuccess) {
+@@ -816,19 +833,19 @@ struct NcEngine::Impl {
+     std::vector<float> h_spec_logits;      // one verify row of logits for MTP speculative sampling
+ 
+     // Rows of logits reduced on the card to the tokens that survive the min_p cut: a full row is 1 MB for this vocabulary.
+-    static constexpr int LOGIT_ROWS = 6;      // last token + 5 drafts
++    int logit_rows = 6;                       // last token + 5 drafts; with --parallel two per seat
+     static constexpr int ROW_CANDS  = 1024;   // kept on the card per row
+     static constexpr int ROW_FIRST  = 128;    // copied at once; the rest only when a row has more
+     uint8_t* d_head4 = nullptr;              // 4-bit copy of the output matrix for the first look (nc_head.inc), last card
+     NcHeadScratch head;
+-    const __nv_bfloat16* two_looks_h = nullptr;   // row 0 came from two looks at this state: d_logits holds 4-bit values
++    std::vector<const __nv_bfloat16*> two_looks_h = std::vector<const __nv_bfloat16*>(6);   // row r came from two looks at this state: d_logits holds 4-bit values
+     static constexpr float HEAD_MARGIN = 2.0f;    // 12 times the spread of the 4-bit logits' error
+     int32_t* d_row_cnt = nullptr;
+     float*   d_row_max = nullptr;
+     float*   d_row_val = nullptr;
+     int32_t* d_row_id  = nullptr;
+     uint8_t* h_rows    = nullptr;
+-    static size_t h_rows_bytes() { return (size_t)LOGIT_ROWS * (4 + ROW_CANDS * 8); }
++    size_t h_rows_bytes() const { return (size_t)logit_rows * (4 + ROW_CANDS * 8); }
+ 
+     // Fills dists[0..rows) from gl.d_logits. false with an empty err: use the full rows (min_p off, or too many candidates).
+     // What nc_rollback_copy needs to bring all GDP blocks of a card back to an earlier state.
+@@ -865,8 +882,8 @@ struct NcEngine::Impl {
+     // One row of logits for the sampler, on its way to the host behind the work queued so far (row_collect picks it up).
+     bool row_queue(GpuCtx& gl, int r, int V, const NcSamplingParams& sp, std::string& err, int n_ids = 0) {
+         const int n = n_ids > 0 ? n_ids : V;         // ids beyond n are left out
+-        int32_t* h_id  = reinterpret_cast<int32_t*>(h_rows + (size_t)LOGIT_ROWS * (4 + ROW_CANDS * 4));
+-        if (r == 0) two_looks_h = nullptr;
++        int32_t* h_id  = reinterpret_cast<int32_t*>(h_rows + (size_t)logit_rows * (4 + ROW_CANDS * 4));
++        two_looks_h[(size_t)r] = nullptr;
+         if (sp.temp <= 0.0f) {
+             nc_argmax_f32(gl.d_logits + (size_t)r * V, n, gl.d_argmax_id + r, gl.d_argmax_val + r, gl.stream);
+             NC_CUDA_CHECK(cudaMemcpyAsync(h_id + (size_t)r * ROW_CANDS, gl.d_argmax_id + r, 4, cudaMemcpyDeviceToHost, gl.stream));
+@@ -876,17 +893,19 @@ struct NcEngine::Impl {
+                              d_row_val + (size_t)r * ROW_CANDS, d_row_id + (size_t)r * (ROW_CANDS + 64), ROW_CANDS, gl.stream);
+         return row_send(gl, r, err);
+     }
+-    // Row 0 of state h, whose activation image is in q8, by two looks.
+-    bool row_two_looks(GpuCtx& gl, const __nv_bfloat16* h, const uint8_t* q8, const NcSamplingParams& sp, std::string& err) {
+-        nc_head4_logits(d_head4, q8, gl.d_logits, gl.output_w.N, gl.output_w.K, gl.stream);
+-        nc_head_two_looks(gl.output_w, q8, gl.d_logits, sp.temp, sp.min_p, HEAD_MARGIN, head, d_row_max, d_row_cnt, d_row_val, d_row_id, ROW_CANDS, gl.stream);
+-        two_looks_h = h;
+-        return row_send(gl, 0, err);
++    // Row r from state h, whose activation image is in q8, by two looks.
++    bool row_two_looks(GpuCtx& gl, int r, const __nv_bfloat16* h, const uint8_t* q8, const NcSamplingParams& sp, std::string& err) {
++        float* logits = gl.d_logits + (size_t)r * gl.output_w.N;
++        nc_head4_logits(d_head4, q8, logits, gl.output_w.N, gl.output_w.K, gl.stream);
++        nc_head_two_looks(gl.output_w, q8, logits, sp.temp, sp.min_p, HEAD_MARGIN, head, d_row_max + (size_t)r * 64, d_row_cnt + r,
++                          d_row_val + (size_t)r * ROW_CANDS, d_row_id + (size_t)r * (ROW_CANDS + 64), ROW_CANDS, gl.stream);
++        two_looks_h[(size_t)r] = h;
++        return row_send(gl, r, err);
+     }
+     bool row_send(GpuCtx& gl, int r, std::string& err) {
+         int32_t* h_cnt = reinterpret_cast<int32_t*>(h_rows);
+-        float*   h_val = reinterpret_cast<float*>(h_rows + (size_t)LOGIT_ROWS * 4);
+-        int32_t* h_id  = reinterpret_cast<int32_t*>(h_rows + (size_t)LOGIT_ROWS * (4 + ROW_CANDS * 4));
++        float*   h_val = reinterpret_cast<float*>(h_rows + (size_t)logit_rows * 4);
++        int32_t* h_id  = reinterpret_cast<int32_t*>(h_rows + (size_t)logit_rows * (4 + ROW_CANDS * 4));
+         NC_CUDA_CHECK(cudaMemcpyAsync(h_cnt + r, d_row_cnt + r, 4, cudaMemcpyDeviceToHost, gl.stream));
+         NC_CUDA_CHECK(cudaMemcpyAsync(h_val + (size_t)r * ROW_CANDS, d_row_val + (size_t)r * ROW_CANDS, ROW_FIRST * 4, cudaMemcpyDeviceToHost, gl.stream));
+         NC_CUDA_CHECK(cudaMemcpyAsync(h_id + (size_t)r * ROW_CANDS, d_row_id + (size_t)r * (ROW_CANDS + 64), ROW_FIRST * 4, cudaMemcpyDeviceToHost, gl.stream));
+@@ -895,16 +914,17 @@ struct NcEngine::Impl {
+     bool row_collect(GpuCtx& gl, int r, int V, const NcSamplingParams& sp, NcSamplingDist& d, std::string& err, int n_ids = 0) {
+         const int n = n_ids > 0 ? n_ids : V;
+         const int32_t* h_cnt = reinterpret_cast<const int32_t*>(h_rows);
+-        float*   h_val = reinterpret_cast<float*>(h_rows + (size_t)LOGIT_ROWS * 4) + (size_t)r * ROW_CANDS;
+-        int32_t* h_id  = reinterpret_cast<int32_t*>(h_rows + (size_t)LOGIT_ROWS * (4 + ROW_CANDS * 4)) + (size_t)r * ROW_CANDS;
+-        const bool two = r == 0 && two_looks_h;
++        float*   h_val = reinterpret_cast<float*>(h_rows + (size_t)logit_rows * 4) + (size_t)r * ROW_CANDS;
++        int32_t* h_id  = reinterpret_cast<int32_t*>(h_rows + (size_t)logit_rows * (4 + ROW_CANDS * 4)) + (size_t)r * ROW_CANDS;
++        const __nv_bfloat16* two = two_looks_h[(size_t)r];
+         const int cnt = h_cnt[r];
+         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+         if (two && (cnt < 1 || cnt > ROW_CANDS)) {   // too many for two looks: the row as it always was
+-            nc_linear_f32(gl.cublas, two_looks_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
++            float* logits = gl.d_logits + (size_t)r * V;
++            nc_linear_f32(gl.cublas, two, gl.output_w, logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+             if (sp.temp <= 0.0f) {
+-                nc_argmax_f32(gl.d_logits, n, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+-                NC_CUDA_CHECK(cudaMemcpyAsync(h_id, gl.d_argmax_id, 4, cudaMemcpyDeviceToHost, gl.stream));
++                nc_argmax_f32(logits, n, gl.d_argmax_id + r, gl.d_argmax_val + r, gl.stream);
++                NC_CUDA_CHECK(cudaMemcpyAsync(h_id, gl.d_argmax_id + r, 4, cudaMemcpyDeviceToHost, gl.stream));
+                 NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+             }
+         }
+@@ -936,14 +956,14 @@ struct NcEngine::Impl {
+     NcLine line;
+ 
+     bool row_dists(GpuCtx& gl, int rows, int V, const NcSamplingParams& sp, std::vector<NcSamplingDist>& dists, std::string& err) {
+-        if (!(sp.min_p > 0.0f && sp.min_p < 1.0f) || sp.temp <= 0.0f || rows > LOGIT_ROWS || !h_rows) return false;
++        if (!(sp.min_p > 0.0f && sp.min_p < 1.0f) || sp.temp <= 0.0f || rows > logit_rows || !h_rows) return false;
+         for (int r = 0; r < rows; ++r) {
+             nc_filter_logits_f32(gl.d_logits + (size_t)r * V, V, sp.temp, sp.min_p, d_row_max + (size_t)r * 64, d_row_cnt + r,
+                                  d_row_val + (size_t)r * ROW_CANDS, d_row_id + (size_t)r * (ROW_CANDS + 64), ROW_CANDS, gl.stream);
+         }
+         int32_t* h_cnt = reinterpret_cast<int32_t*>(h_rows);
+-        float*   h_val = reinterpret_cast<float*>(h_rows + (size_t)LOGIT_ROWS * 4);
+-        int32_t* h_id  = reinterpret_cast<int32_t*>(h_rows + (size_t)LOGIT_ROWS * (4 + ROW_CANDS * 4));
++        float*   h_val = reinterpret_cast<float*>(h_rows + (size_t)logit_rows * 4);
++        int32_t* h_id  = reinterpret_cast<int32_t*>(h_rows + (size_t)logit_rows * (4 + ROW_CANDS * 4));
+         NC_CUDA_CHECK(cudaMemcpyAsync(h_cnt, d_row_cnt, (size_t)rows * 4, cudaMemcpyDeviceToHost, gl.stream));
+         NC_CUDA_CHECK(cudaMemcpy2DAsync(h_val, ROW_CANDS * 4, d_row_val, ROW_CANDS * 4, ROW_FIRST * 4, (size_t)rows, cudaMemcpyDeviceToHost, gl.stream));
+         NC_CUDA_CHECK(cudaMemcpy2DAsync(h_id, ROW_CANDS * 4, d_row_id, (ROW_CANDS + 64) * 4, ROW_FIRST * 4, (size_t)rows, cudaMemcpyDeviceToHost, gl.stream));
+@@ -1110,6 +1130,150 @@ struct NcEngine::Impl {
+         return true;
+     }
+ 
++    // Working buffers of one card for pieces of up to Tmax tokens, in groups.  A block needs those of its mixer first and those of its
++    // experts afterwards, never both, unless they run side by side.  Nobody reads WORK_GDP_IN any more when the recurrence begins.
++    enum : int { WORK_BASE = 1, WORK_EMB = 2, WORK_GDP = 4, WORK_DSA = 8, WORK_DENSE = 16, WORK_EXPERTS = 32, WORK_HOST = 64, WORK_GDP_IN = 128, WORK_ALL = 255 };
++    bool alloc_work(GpuCtx& g, const NcConfig& cfg, const NcEngineOpts& opts, int Tmax, bool kquant_experts, int what, std::string& err) {
++        const bool base = what & WORK_BASE, emb = what & WORK_EMB, gdp = what & WORK_GDP, gdp_in = what & WORK_GDP_IN, dsa = what & WORK_DSA, dense = what & WORK_DENSE, experts = what & WORK_EXPERTS;
++        const int H = cfg.dim, R = cfg.num_residuals, L = cfg.expert_latent_dim, I = cfg.expert_hidden_dim, K = cfg.num_experts_per_tok;
++        if (base && !(g.d_streams       = g.dev_alloc<float>((size_t)Tmax * R * H, err))) return false;
++        if (emb && !(g.d_emb_in        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
++        if (base && !(g.d_normed        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
++        if (base && !(g.d_shortcut      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
++        if (base && !(g.d_mixer_out     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
++        if (base && !(g.d_ffn_in        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
++        if (base && !(g.d_ffn_out       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
++        if (base && !(g.d_shared_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
++        if (base && !(g.d_routed_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
++
++        const int gdp_fused_dim = cfg.gdp_q_dim() + cfg.gdp_k_dim() + cfg.gdp_v_dim() + cfg.gdp_o_dim()
++                                + cfg.gdp_n_v_heads + cfg.gdp_n_v_heads * cfg.gdp_num_householder;
++        const int dsa_fused_dim = cfg.n_heads * cfg.head_dim + 2 * cfg.n_kv_heads * cfg.head_dim
++                                + cfg.dsa_head_dim + cfg.dsa_n_heads;
++        if (gdp_in && !(g.d_gdp_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * gdp_fused_dim, err))) return false;
++        if (dsa && !(g.d_dsa_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * dsa_fused_dim, err))) return false;
++        if (gdp_in && !(g.d_gdp_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.gdp_q_dim(), err))) return false;
++        if (gdp_in && !(g.d_gdp_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.gdp_k_dim(), err))) return false;
++        if (gdp_in && !(g.d_gdp_v         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.gdp_v_dim(), err))) return false;
++        if (gdp && !(g.d_gdp_q_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.gdp_q_dim(), err))) return false;
++        if (gdp && !(g.d_gdp_k_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.gdp_k_dim(), err))) return false;
++        if (gdp && !(g.d_gdp_v_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.gdp_v_dim(), err))) return false;
++        if (gdp && !(g.d_gdp_gate      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.gdp_o_dim(), err))) return false;
++        if (gdp && !(g.d_gdp_decay     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.gdp_n_v_heads, err))) return false;
++        if (gdp && !(g.d_gdp_beta      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.gdp_n_v_heads * cfg.gdp_num_householder, err))) return false;
++        if (gdp && !(g.d_gdp_o         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.gdp_o_dim(), err))) return false;
++        if (gdp && !(g.d_gdp_onorm     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.gdp_o_dim(), err))) return false;
++
++        if (dsa && !(g.d_dsa_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.n_heads * cfg.head_dim, err))) return false;
++        if (dsa && !(g.d_dsa_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.head_dim, err))) return false;
++        if (dsa && !(g.d_dsa_v         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.head_dim, err))) return false;
++        if (dsa && !(g.d_dsa_o         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.n_heads * cfg.head_dim, err))) return false;
++        if (dsa && !(g.d_idx_qin       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
++        if (dsa && !(g.d_idx_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.dsa_n_heads * cfg.dsa_head_dim, err))) return false;
++        if (dsa && !(g.d_idx_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.dsa_head_dim, err))) return false;
++        if (dsa && !(g.d_idx_kn        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.dsa_head_dim, err))) return false;
++        if (dsa && !(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.dsa_n_heads, err))) return false;
++        const size_t idx_tile_rows = (size_t)std::min(Tmax, GpuCtx::IDX_TILE);
++        if (dsa && !(g.d_idx_scores       = g.dev_alloc<float>(idx_tile_rows * (size_t)opts.max_ctx, err))) return false;
++        if (dsa && !(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>((size_t)2052 + (size_t)opts.max_ctx, err))) return false;
++        if (dsa && !(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmax * cfg.dsa_topk, err))) return false;
++        const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 256u);
++        if (dsa && !(g.d_attn_split_o  = g.dev_alloc<float>(max_split_slots * cfg.n_heads * cfg.head_dim, err))) return false;
++        if (dsa && !(g.d_attn_split_ml = g.dev_alloc<float>(max_split_slots * cfg.n_heads * 2, err))) return false;
++
++        if (dense && !(g.d_dense_inter   = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg.hidden_dim, err))) return false;
++        if (base && !(g.d_shared_inter  = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * I, err))) return false;
++        if (base && !(g.d_router_logits = g.dev_alloc<float>((size_t)Tmax * cfg.num_experts, err))) return false;
++        if (base && !(g.d_topk_ids      = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
++        if (base && !(g.d_topk_wts      = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
++        if (base && !(g.d_latent_in     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
++        if (base && !(g.d_latent_in_f32 = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
++        if (base && !(g.d_latent_accum  = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
++        if (base && !(g.d_latent_cpu_in = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
++        if (base && !(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
++        if (experts && !(g.d_moe_inter     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * K * I, err))) return false;
++
++        if (base && !(g.d_w1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
++        if (base && !(g.d_s1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
++        if (base && !(g.d_w2_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
++        if (base && !(g.d_s2_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
++        if (base && !(g.d_task_tok = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
++        if (base && !(g.d_task_wt  = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
++        if (base && !(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax * K, err))) return false;
++        if (base && !(g.d_card_cnt = g.dev_alloc<int32_t>((size_t)cfg.num_experts, err))) return false;
++        if (base && !(g.d_card_off = g.dev_alloc<int32_t>((size_t)cfg.num_experts, err))) return false;
++        if (base && is_gguf) {
++            const int max_act_k = std::max({2 * H, cfg.hidden_dim, I, cfg.n_heads * cfg.head_dim, cfg.gdp_o_dim()});
++            if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
++            if (!(g.d_side_q8      = g.dev_alloc<uint8_t>(nc_act_img_col_bytes(max_act_k), err))) return false;
++            if (kquant_experts) {
++                if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
++                if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
++                if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
++            }
++        }
++        if (!(what & WORK_HOST)) return true;
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_ids, (size_t)Tmax * K * sizeof(int32_t)));
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_wts, (size_t)Tmax * K * sizeof(float)));
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_in, (size_t)Tmax * L * sizeof(float)));
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu, (size_t)Tmax * L * sizeof(float)));
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_w1_ptrs, (size_t)Tmax * K * sizeof(void*)));
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_s1_ptrs, (size_t)Tmax * K * sizeof(void*)));
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_w2_ptrs, (size_t)Tmax * K * sizeof(void*)));
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_s2_ptrs, (size_t)Tmax * K * sizeof(void*)));
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_task_tok, (size_t)Tmax * K * sizeof(int32_t)));
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_task_wt, (size_t)Tmax * K * sizeof(float)));
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_groups, (size_t)Tmax * K * sizeof(GpuExpertGroup)));
++        const size_t sd2h_cap = single_d2h_ids_bytes(GpuCtx::SINGLE_D2H_MAX_T, std::max(K, GpuTaskPacket::MAX_K))
++                              + single_d2h_wts_bytes(GpuCtx::SINGLE_D2H_MAX_T, std::max(K, GpuTaskPacket::MAX_K))
++                              + (size_t)GpuCtx::SINGLE_D2H_MAX_T * (size_t)L * sizeof(float);
++        if (!(g.d_router_d2h = g.dev_alloc<uint8_t>(sd2h_cap, err))) return false;
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_router_d2h, sd2h_cap));
++        if (!(g.d_task_pkt = g.dev_alloc<GpuTaskPacket>(GpuCtx::TASK_PKT_RING, err))) return false;
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(GpuTaskPacket)));
++        if (!(g.d_group_pkt = g.dev_alloc<GpuGroupPacket>(GpuCtx::GROUP_PKT_RING, err))) return false;
++        NC_CUDA_CHECK(cudaMallocHost(&g.h_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket)));
++        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
++        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
++        for (int ri = 0; ri < GpuCtx::CPU_OUT_RING; ++ri) {
++            NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
++            NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.cpu_ring_ev[ri], cudaEventDisableTiming));
++            g.cpu_ring_busy[ri] = false;
++        }
++        return true;
++    }
++
++    // Warm cuBLAS strided-batched FP32 SGEMM handle once at load so first pp512 never pays ~50ms cold init!
++    static void warm_gdp_wy(GpuCtx& g) {
++        if (g.d_gdp_wy == nullptr || g.cublas == nullptr) return;
++        float* wf = static_cast<float*>(g.d_gdp_wy);
++        const float one = 1.0f, zero = 0.0f;
++        cudaMemsetAsync(wf, 0, 768u * sizeof(float), g.stream);
++        cublasSetStream(g.cublas, g.stream);
++        cublasSgemmStridedBatched(g.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
++                                  16, 16, 16, &one,
++                                  wf, 16, 256,
++                                  wf + 256, 16, 256,
++                                  &zero,
++                                  wf + 512, 16, 256, 1);
++        cudaStreamSynchronize(g.stream);
++    }
++
++    // Many buffers as one block of memory: `fill` allocates them with g.dev_alloc, first only to count, then for real.
++    template <class F>
++    bool in_one_block(GpuCtx& g, F&& fill, std::string& err) {
++        GpuCtx::Arena a;
++        g.arena = &a;
++        bool ok = fill();
++        g.arena = nullptr;
++        if (!ok || !(a.base = g.dev_alloc<uint8_t>(a.top + 256, err))) return false;
++        a.at = 0;
++        g.arena = &a;
++        ok = fill();
++        g.arena = nullptr;
++        return ok;
++    }
++
+     bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err) {
+         dc.kv_type = opts.kv_type;
+         const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
+@@ -1228,6 +1392,81 @@ struct NcEngine::Impl {
+     static constexpr size_t kMaxCheckpoints = 4;
+     std::vector<PrefixCheckpoint> checkpoints;
+     NcPrefixKvTracker prefix_kv;
++
++    using Seats = NcSeats<GpuCtx, GdpState, DsaCache, NcRollbackDesc, PrefixCheckpoint>;
++    std::unique_ptr<Seats> seats;   // --parallel
++    int hist_rows = 6;              // rows of GdpState::*_hist
++
++    // Keeps a copy of a conversation's states in main memory.  `beside`: other work may be on the cards' streams, not for this conversation.
++    bool snapshot(const NcConfig& cfg, int pos, const std::vector<int>& tokens, const NcPrefixKvTracker& kv, int mtp_pos,
++                  const std::vector<GdpState>& gdp, const __nv_bfloat16* d_last_h, std::vector<PrefixCheckpoint>& list, bool beside) {
++        std::string err;
++        if (pos <= 0 || (int)tokens.size() != pos) return false;
++        if ((int)kv.kv_tokens.size() < pos) return false;
++        for (int i = 0; i < pos; ++i) {
++            int t = tokens[(size_t)i];
++            if (t < 0 || kv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
++        }
++        if (mtp.loaded && (mtp_pos < 0 || mtp_pos > (int)kv.mtp_kv_tokens.size())) {
++            return false;
++        }
++
++        PrefixCheckpoint cp;
++        cp.pos = pos;
++        cp.mtp_pos = mtp.loaded ? mtp_pos : 0;
++        cp.tokens = tokens;
++        if (mtp.loaded && cp.mtp_pos > 0) {
++            cp.mtp_tokens.assign(kv.mtp_kv_tokens.begin(),
++                                 kv.mtp_kv_tokens.begin() + cp.mtp_pos);
++        }
++
++        const size_t q_bytes = (size_t)cfg.gdp_q_dim() * 3 * 2;
++        const size_t k_bytes = (size_t)cfg.gdp_k_dim() * 3 * 2;
++        const size_t v_bytes = (size_t)cfg.gdp_v_dim() * 3 * 2;
++        const size_t s_bytes = (size_t)cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * sizeof(float);
++        cp.gdp.resize((size_t)cfg.num_gdp_layers);
++        auto stream_of = [&](const GpuCtx& g) { return beside ? g.copy_stream : g.stream; };
++
++        for (int b = 0; b < (int)blocks.size(); ++b) {
++            const auto& bw = blocks[(size_t)b];
++            if (bw.spec.mixer != MixerKind::GDP) continue;
++            auto& g = gpus[(size_t)bw.gpu_slot];
++            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
++            const auto& gs = gdp[(size_t)bw.spec.gdp_idx];
++            auto& snap = cp.gdp[(size_t)bw.spec.gdp_idx];
++            snap.q_conv.resize(q_bytes);
++            snap.k_conv.resize(k_bytes);
++            snap.v_conv.resize(v_bytes);
++            snap.ssm.resize(s_bytes);
++            NC_CUDA_CHECK(cudaMemcpyAsync(snap.q_conv.data(), gs.q_conv, q_bytes, cudaMemcpyDeviceToHost, stream_of(g)));
++            NC_CUDA_CHECK(cudaMemcpyAsync(snap.k_conv.data(), gs.k_conv, k_bytes, cudaMemcpyDeviceToHost, stream_of(g)));
++            NC_CUDA_CHECK(cudaMemcpyAsync(snap.v_conv.data(), gs.v_conv, v_bytes, cudaMemcpyDeviceToHost, stream_of(g)));
++            NC_CUDA_CHECK(cudaMemcpyAsync(snap.ssm.data(),    gs.ssm,    s_bytes, cudaMemcpyDeviceToHost, stream_of(g)));
++        }
++
++        auto& gl = gpus.back();
++        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
++        cp.saved_last_h.resize((size_t)cfg.dim);
++        NC_CUDA_CHECK(cudaMemcpyAsync(cp.saved_last_h.data(), d_last_h,
++                                      (size_t)cfg.dim * 2, cudaMemcpyDeviceToHost, stream_of(gl)));
++
++        for (auto& g : gpus) {
++            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
++            NC_CUDA_CHECK(cudaStreamSynchronize(stream_of(g)));
++        }
++
++        for (auto& existing : list) {
++            if (existing.pos == cp.pos && existing.tokens == cp.tokens) {
++                existing = std::move(cp);
++                return true;
++            }
++        }
++        if (list.size() >= kMaxCheckpoints) {
++            list.erase(list.begin());
++        }
++        list.push_back(std::move(cp));
++        return true;
++    }
+     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
+     size_t suffix_synced_len = 0;
+     double mtp_accept_ema = 0.70;
+@@ -1935,6 +2174,8 @@ struct NcEngine::Impl {
+         if (!out.raw) return false;
+         NC_CUDA_CHECK(cudaMemcpy(out.raw, buf.data(), nb, cudaMemcpyHostToDevice));
+         if (nc_qtype_is_kquant(qt)) kquant_linear_count++;
++        if (track_prefill_deq && !(g.has_bf16_tc && qt == NcQuantType::Q8_0 && nc_q8_direct(N, K))) g.max_unpack_elems = std::max(g.max_unpack_elems, (size_t)N * (size_t)K);
++        if (track_prefill_deq && (qt == NcQuantType::F32 || qt == NcQuantType::F16)) g.float_linears = true;
+         if (track_prefill_deq) g.max_deq_elems = std::max(g.max_deq_elems, (size_t)N * (size_t)K);
+         return true;
+     }
+@@ -1988,6 +2229,8 @@ struct NcEngine::Impl {
+             NC_CUDA_CHECK(cudaMemcpy(out.raw, buf.data(), total_b, cudaMemcpyHostToDevice));
+             if (nc_qtype_is_kquant(qt)) kquant_linear_count += (int)items.size();
+             g.max_deq_elems = std::max(g.max_deq_elems, (size_t)total_N * (size_t)K);
++            if (!(g.has_bf16_tc && qt == NcQuantType::Q8_0 && nc_q8_direct(total_N, K))) g.max_unpack_elems = std::max(g.max_unpack_elems, (size_t)total_N * (size_t)K);
++            if (qt == NcQuantType::F32 || qt == NcQuantType::F16) g.float_linears = true;
+         }
+         stacked = true;
+         return true;
+@@ -2493,7 +2736,7 @@ struct NcEngine::Impl {
+             nc_linear(g.cublas, x_in, w.w_beta, g.d_gdp_beta, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
+         }
+ 
+-        const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
++        const bool rec = (record_gdp_hist || g.keep_hist) && (T <= 6) && (st.ssm_hist != nullptr);
+         nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
+                                p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
+                                p_v, g.d_gdp_v_c, st.v_conv, w.v_conv1d, dv,
+@@ -3360,21 +3603,31 @@ struct NcEngine::Impl {
+         }
+     }
+ 
++    // Whose text the drafter works on when it is not the engine's own (--parallel)
++    struct MtpSeat { DsaCache* cache; int* pos; NcPrefixKvTracker* kv; std::vector<PrefixCheckpoint>* checkpoints; uint16_t* h_emb; };
++
+     // Batched MTP forward (T=1 for drafting/boundary, T=chunk-1 for fast prefill KV catchup)
+     void run_mtp_batch(GpuCtx& gl, const NcConfig& cfg, const int* tok_ids, const __nv_bfloat16* prev_h,
+                        int T, __nv_bfloat16* out_h, bool overlap_cpu, int promote_thresh, NcStats& stats,
+-                       bool is_speculative_draft = false) {
++                       bool is_speculative_draft = false, const MtpSeat* seat = nullptr) {
+         if (T <= 0) return;
+         const int H = cfg.dim;
+         auto& m = mtp;
+         // Nobody reads the result of a catch-up (out_h == nullptr): the block's own cache is all it leaves behind, and that
+         // depends on the projected input alone.  No search, attention or experts then.
+         const bool kv_only = out_h == nullptr;
+-        const int slot = (mtp_emb.next ^= 1);
+-        cudaEventSynchronize(mtp_emb.ev[slot]);       // its last upload is done
+-        stage_token_embeddings(tok_ids, T, H, cfg.vocab_size, mtp_emb.h[slot]);
+-        cudaMemcpyAsync(gl.d_emb_in, mtp_emb.h[slot], (size_t)T * H * 2, cudaMemcpyHostToDevice, gl.stream);
+-        cudaEventRecord(mtp_emb.ev[slot], gl.stream);
++        if (seat) {                                   // the caller knows that nobody reads h_emb any more
++            stage_token_embeddings(tok_ids, T, H, cfg.vocab_size, seat->h_emb);
++            cudaMemcpyAsync(gl.d_emb_in, seat->h_emb, (size_t)T * H * 2, cudaMemcpyHostToDevice, gl.stream);
++        } else {
++            const int slot = (mtp_emb.next ^= 1);
++            cudaEventSynchronize(mtp_emb.ev[slot]);   // its last upload is done
++            stage_token_embeddings(tok_ids, T, H, cfg.vocab_size, mtp_emb.h[slot]);
++            cudaMemcpyAsync(gl.d_emb_in, mtp_emb.h[slot], (size_t)T * H * 2, cudaMemcpyHostToDevice, gl.stream);
++            cudaEventRecord(mtp_emb.ev[slot], gl.stream);
++        }
++        DsaCache& cache = seat ? *seat->cache : m.cache;
++        int& mpos = seat ? *seat->pos : m.pos;
+ 
+         nc_rmsnorm_bf16(gl.d_emb_in, m.norm_e, gl.d_normed, T, H, cfg.norm_eps, gl.stream);
+         nc_rmsnorm_bf16(prev_h, m.norm_h, gl.d_ffn_in, T, H, cfg.norm_eps, gl.stream);
+@@ -3391,9 +3644,9 @@ struct NcEngine::Impl {
+             queue_moe_router(gl, m.moe, cfg, gl.d_shortcut, T);
+         }
+ 
+-        prefix_kv.on_mtp_write(m.pos, tok_ids, T, is_speculative_draft, checkpoints);
+-        run_dsa_mixer(gl, m.dsa, m.cache, cfg, gl.d_normed, gl.d_mixer_out, m.pos, T, nullptr, kv_only);
+-        m.pos += T;
++        (seat ? *seat->kv : prefix_kv).on_mtp_write(mpos, tok_ids, T, is_speculative_draft, seat ? *seat->checkpoints : checkpoints);
++        run_dsa_mixer(gl, m.dsa, cache, cfg, gl.d_normed, gl.d_mixer_out, mpos, T, nullptr, kv_only);
++        mpos += T;
+         if (kv_only) return;
+ 
+         nc_add_bf16(gl.d_mtp_res, gl.d_mixer_out, gl.d_mtp_res, (int64_t)T * H, gl.stream);
+@@ -3424,6 +3677,7 @@ NcEngine::~NcEngine() { unload(); }
+ 
+ void NcEngine::unload() {
+     if (!impl_) return;
++    seats_free();
+     line_flush();
+     line_free();
+     if (!impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
+@@ -3553,6 +3807,14 @@ NcHostLink nc_probe_host_link(int dev) {
+ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+     unload();
+     opts_ = opts;
++    opts_.parallel = std::max(1, opts.parallel);
++    if (opts.parallel > 1 && (opts.gpu_ids.size() < 3 || opts.draft_line <= 0 || !opts.card_dispatch || !opts.load_mtp || opts.elastic ||
++                              opts.peer_device >= 0 || opts.lookup_min_match > 0 || !NcGgufDir::is_gguf_path(opts.model_dir))) {
++        err = "--parallel needs a GGUF model, --gpus 3 or more, --mtp 1, --draft-line and --card-dispatch 1, and goes without --elastic, --peer-device and --lookup";
++        return false;
++    }
++    impl_->logit_rows = opts.parallel > 1 ? std::max(6, 2 * opts.parallel) : 6;
++    impl_->two_looks_h.assign((size_t)impl_->logit_rows, nullptr);
+     {
+         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
+         impl_->seg_graphs_on = opts.cuda_graph >= 0 ? opts.cuda_graph != 0 : (eg != nullptr && std::atoi(eg) != 0);
+@@ -3913,110 +4175,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         size_t fb0 = 0, tb = 0;
+         cudaMemGetInfo(&fb0, &tb);
+ 
+-        if (!(g.d_streams       = g.dev_alloc<float>((size_t)Tmax * R * H, err))) return false;
+-        if (!(g.d_emb_in        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+-        if (!(g.d_normed        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+-        if (!(g.d_shortcut      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+-        if (!(g.d_mixer_out     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+-        if (!(g.d_ffn_in        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+-        if (!(g.d_ffn_out       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+-        if (!(g.d_shared_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+-        if (!(g.d_routed_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+-
+-        const int gdp_fused_dim = cfg_.gdp_q_dim() + cfg_.gdp_k_dim() + cfg_.gdp_v_dim() + cfg_.gdp_o_dim()
+-                                + cfg_.gdp_n_v_heads + cfg_.gdp_n_v_heads * cfg_.gdp_num_householder;
+-        const int dsa_fused_dim = cfg_.n_heads * cfg_.head_dim + 2 * cfg_.n_kv_heads * cfg_.head_dim
+-                                + cfg_.dsa_head_dim + cfg_.dsa_n_heads;
+-        if (!(g.d_gdp_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * gdp_fused_dim, err))) return false;
+-        if (!(g.d_dsa_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * dsa_fused_dim, err))) return false;
+-        if (!(g.d_gdp_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_q_dim(), err))) return false;
+-        if (!(g.d_gdp_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_k_dim(), err))) return false;
+-        if (!(g.d_gdp_v         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_v_dim(), err))) return false;
+-        if (!(g.d_gdp_q_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_q_dim(), err))) return false;
+-        if (!(g.d_gdp_k_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_k_dim(), err))) return false;
+-        if (!(g.d_gdp_v_c       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_v_dim(), err))) return false;
+-        if (!(g.d_gdp_gate      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
+-        if (!(g.d_gdp_decay     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_n_v_heads, err))) return false;
+-        if (!(g.d_gdp_beta      = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, err))) return false;
+-        if (!(g.d_gdp_o         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
+-        if (!(g.d_gdp_onorm     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_o_dim(), err))) return false;
+-
+-        if (!(g.d_dsa_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.n_heads * cfg_.head_dim, err))) return false;
+-        if (!(g.d_dsa_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.head_dim, err))) return false;
+-        if (!(g.d_dsa_v         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.head_dim, err))) return false;
+-        if (!(g.d_dsa_o         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.n_heads * cfg_.head_dim, err))) return false;
+-        if (!(g.d_idx_qin       = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
+-        if (!(g.d_idx_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads * cfg_.dsa_head_dim, err))) return false;
+-        if (!(g.d_idx_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_head_dim, err))) return false;
+-        if (!(g.d_idx_kn        = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_head_dim, err))) return false;
+-        if (!(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads, err))) return false;
+-        const size_t idx_tile_rows = (size_t)std::min(Tmax, GpuCtx::IDX_TILE);
+-        if (!(g.d_idx_scores       = g.dev_alloc<float>(idx_tile_rows * (size_t)opts.max_ctx, err))) return false;
+-        if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>((size_t)2052 + (size_t)opts.max_ctx, err))) return false;
+-        if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmax * cfg_.dsa_topk, err))) return false;
+-        const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 256u);
+-        if (!(g.d_attn_split_o  = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * cfg_.head_dim, err))) return false;
+-        if (!(g.d_attn_split_ml = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * 2, err))) return false;
+-
+-        if (!(g.d_dense_inter   = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.hidden_dim, err))) return false;
+-        if (!(g.d_shared_inter  = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * I, err))) return false;
+-        if (!(g.d_router_logits = g.dev_alloc<float>((size_t)Tmax * cfg_.num_experts, err))) return false;
+-        if (!(g.d_topk_ids      = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
+-        if (!(g.d_topk_wts      = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
+-        if (!(g.d_latent_in     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
+-        if (!(g.d_latent_in_f32 = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
+-        if (!(g.d_latent_accum  = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
+-        if (!(g.d_latent_cpu_in = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
+-        if (!(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
+-        if (!(g.d_moe_inter     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * K * I, err))) return false;
+-
+-        if (!(g.d_w1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
+-        if (!(g.d_s1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
+-        if (!(g.d_w2_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
+-        if (!(g.d_s2_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
+-        if (!(g.d_task_tok = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
+-        if (!(g.d_task_wt  = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
+-        if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax * K, err))) return false;
+-        if (!(g.d_card_cnt = g.dev_alloc<int32_t>((size_t)cfg_.num_experts, err))) return false;
+-        if (!(g.d_card_off = g.dev_alloc<int32_t>((size_t)cfg_.num_experts, err))) return false;
+-        if (impl_->is_gguf) {
+-            const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
+-            if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
+-            if (!(g.d_side_q8      = g.dev_alloc<uint8_t>(nc_act_img_col_bytes(max_act_k), err))) return false;
+-            if (kquant_experts) {
+-                if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
+-                if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
+-                if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
+-            }
+-        }
+-
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_ids, (size_t)Tmax * K * sizeof(int32_t)));
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_wts, (size_t)Tmax * K * sizeof(float)));
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_in, (size_t)Tmax * L * sizeof(float)));
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu, (size_t)Tmax * L * sizeof(float)));
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_w1_ptrs, (size_t)Tmax * K * sizeof(void*)));
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_s1_ptrs, (size_t)Tmax * K * sizeof(void*)));
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_w2_ptrs, (size_t)Tmax * K * sizeof(void*)));
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_s2_ptrs, (size_t)Tmax * K * sizeof(void*)));
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_task_tok, (size_t)Tmax * K * sizeof(int32_t)));
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_task_wt, (size_t)Tmax * K * sizeof(float)));
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_groups, (size_t)Tmax * K * sizeof(GpuExpertGroup)));
+-        const size_t sd2h_cap = Impl::single_d2h_ids_bytes(GpuCtx::SINGLE_D2H_MAX_T, std::max(K, GpuTaskPacket::MAX_K))
+-                              + Impl::single_d2h_wts_bytes(GpuCtx::SINGLE_D2H_MAX_T, std::max(K, GpuTaskPacket::MAX_K))
+-                              + (size_t)GpuCtx::SINGLE_D2H_MAX_T * (size_t)L * sizeof(float);
+-        if (!(g.d_router_d2h = g.dev_alloc<uint8_t>(sd2h_cap, err))) return false;
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_router_d2h, sd2h_cap));
+-        if (!(g.d_task_pkt = g.dev_alloc<GpuTaskPacket>(GpuCtx::TASK_PKT_RING, err))) return false;
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(GpuTaskPacket)));
+-        if (!(g.d_group_pkt = g.dev_alloc<GpuGroupPacket>(GpuCtx::GROUP_PKT_RING, err))) return false;
+-        NC_CUDA_CHECK(cudaMallocHost(&g.h_group_pkt, (size_t)GpuCtx::GROUP_PKT_RING * sizeof(GpuGroupPacket)));
+-        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
+-        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
+-        for (int ri = 0; ri < GpuCtx::CPU_OUT_RING; ++ri) {
+-            NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
+-            NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.cpu_ring_ev[ri], cudaEventDisableTiming));
+-            g.cpu_ring_busy[ri] = false;
+-        }
++        if (opts.parallel > 1) {     // what mixers and experts need comes when it is known how much the experts leave (seats_work_buffers)
++            bool dense = false;
++            for (int b = 0; b < n_blocks; ++b) dense = dense || (gpu_of_block(b) == gi && cfg_.blocks[(size_t)b].ffn == FfnKind::DENSE);
++            const int what = Impl::WORK_BASE | (dense ? Impl::WORK_DENSE : 0) | (gi == 0 || gi + 1 == n_gpus ? Impl::WORK_EMB : 0);
++            if (!impl_->in_one_block(g, [&] { return impl_->alloc_work(g, cfg_, opts, Tmax, kquant_experts, what, err); }, err)) return false;
++            if (!impl_->alloc_work(g, cfg_, opts, Tmax, kquant_experts, Impl::WORK_HOST, err)) return false;
++        } else if (!impl_->alloc_work(g, cfg_, opts, Tmax, kquant_experts, Impl::WORK_ALL, err)) return false;
+ 
+         size_t fb1 = 0;
+         cudaMemGetInfo(&fb1, &tb);
+@@ -4024,7 +4189,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+     }
+ 
+     // Tokens a card can step back: the drafts of one verify pass, or everything that can be under way with --draft-line.
+-    const int hist_rows = opts_.draft_line > 0 ? NC_HIST_ROWS : 6;
++    const int hist_rows = impl_->hist_rows = opts_.draft_line > 0 ? NC_HIST_ROWS : 6;
+     impl_->blocks.resize((size_t)n_blocks);
+     impl_->gdp_states.resize((size_t)cfg_.num_gdp_layers);
+     impl_->dsa_caches.resize((size_t)cfg_.num_dsa_layers);
+@@ -4168,17 +4333,17 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         if (!fh) return false;
+         gl.d_final_h = fh + H;
+         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
+-        if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)6 * cfg_.vocab_size, err))) return false;
++        if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)(opts.parallel > 1 ? 1 : 6) * cfg_.vocab_size, err))) return false;   // the seats have their own
+         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
+         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(64, err))) return false;
+         if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(1, err))) return false;
+         if (!(gl.d_cand_val     = gl.dev_alloc<float>(1024, err))) return false;
+         if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>(1024 + 64, err))) return false;
+-        if (!(impl_->d_row_cnt = gl.dev_alloc<int32_t>(Impl::LOGIT_ROWS, err))) return false;
+-        if (!(impl_->d_row_max = gl.dev_alloc<float>((size_t)Impl::LOGIT_ROWS * 64, err))) return false;
+-        if (!(impl_->d_row_val = gl.dev_alloc<float>((size_t)Impl::LOGIT_ROWS * Impl::ROW_CANDS, err))) return false;
+-        if (!(impl_->d_row_id  = gl.dev_alloc<int32_t>((size_t)Impl::LOGIT_ROWS * (Impl::ROW_CANDS + 64), err))) return false;
+-        NC_CUDA_CHECK(cudaMallocHost(&impl_->h_rows, Impl::h_rows_bytes()));
++        if (!(impl_->d_row_cnt = gl.dev_alloc<int32_t>(impl_->logit_rows, err))) return false;
++        if (!(impl_->d_row_max = gl.dev_alloc<float>((size_t)impl_->logit_rows * 64, err))) return false;
++        if (!(impl_->d_row_val = gl.dev_alloc<float>((size_t)impl_->logit_rows * Impl::ROW_CANDS, err))) return false;
++        if (!(impl_->d_row_id  = gl.dev_alloc<int32_t>((size_t)impl_->logit_rows * (Impl::ROW_CANDS + 64), err))) return false;
++        NC_CUDA_CHECK(cudaMallocHost(&impl_->h_rows, impl_->h_rows_bytes()));
+ 
+         const bool embedded_mtp = cfg_.gguf_mtp_block >= 0 && opts.mtp_dir.empty();
+         const bool use_gguf_mtp = impl_->has_mtp_gguf || embedded_mtp;
+@@ -4228,8 +4393,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         auto& g = impl_->gpus[(size_t)gi];
+         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+         size_t need = 0;
+-        const size_t max_q = std::max(g.max_fp8_elems, g.max_deq_elems);
+-        const size_t f32_io_need = (size_t)2 * (size_t)Tmax * g.max_linear_io;
++        const bool least = opts.parallel > 1 && g.has_bf16_tc;    // room for more seats instead of scratch that is of no use here
++        const size_t max_q = std::max(g.max_fp8_elems, least ? g.max_unpack_elems : g.max_deq_elems);
++        const size_t f32_io_need = least && !g.float_linears ? 0 : (size_t)2 * (size_t)Tmax * g.max_linear_io;
+         if (nc_use_fp32_prefill(g.dev_id)) {
+             need = (std::max(g.max_linear_elems, max_q) + (size_t)Tmax * g.max_linear_io) * 2u;
+         } else if (!g.has_bf16_tc) {
+@@ -4243,7 +4409,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         }
+         // Exact FP32 WY chunked GDP prefill scratch: reuse d_fp8_deq or d_idx_scores at 0 extra VRAM when large enough,
+         // else allocate a compact 64-tok sub-batch workspace (~18 MiB for Nano, ~30 MiB for Flash).
+-        if (cfg_.num_gdp_layers > 0 && cfg_.gdp_qk_head_dim == 128 && cfg_.gdp_v_head_dim == 64 && cfg_.gdp_num_householder == 3) {
++        if (opts.parallel <= 1 && cfg_.num_gdp_layers > 0 && cfg_.gdp_qk_head_dim == 128 && cfg_.gdp_v_head_dim == 64 && cfg_.gdp_num_householder == 3) {
+             const size_t wy_min = nc_gdp_wy_workspace_bytes(32, cfg_.gdp_n_v_heads);
+             const size_t wy_compact = nc_gdp_wy_workspace_bytes(64, cfg_.gdp_n_v_heads);
+             const size_t idx_bytes = (size_t)std::min(Tmax, GpuCtx::IDX_TILE) * (size_t)opts.max_ctx * sizeof(float);
+@@ -4258,20 +4424,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+             } else {
+                 err.clear(); // non-fatal: fall back seamlessly to sequential k_gdp_recurrence_128x8
+             }
+-            // Warm cuBLAS strided-batched FP32 SGEMM handle once at load so first pp512 never pays ~50ms cold init!
+-            if (g.d_gdp_wy != nullptr && g.cublas != nullptr) {
+-                float* wf = static_cast<float*>(g.d_gdp_wy);
+-                const float one = 1.0f, zero = 0.0f;
+-                cudaMemsetAsync(wf, 0, 768u * sizeof(float), g.stream);
+-                cublasSetStream(g.cublas, g.stream);
+-                cublasSgemmStridedBatched(g.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+-                                          16, 16, 16, &one,
+-                                          wf, 16, 256,
+-                                          wf + 256, 16, 256,
+-                                          &zero,
+-                                          wf + 512, 16, 256, 1);
+-                cudaStreamSynchronize(g.stream);
+-            }
++            impl_->warm_gdp_wy(g);
+         }
+         if (opts.promote_thresh > 0 && impl_->max_eb_total > 0) {
+             for (int ri = 0; ri < GpuCtx::PROMO_RING; ++ri) {
+@@ -4374,6 +4527,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         }
+     }
+ 
++    if (opts.parallel > 1 && !seats_alloc(err)) return false;
++
+     int peer_slots_per_layer = 0;
+     if (opts.peer_device >= 0) {
+         if (n_gpus != 1 || opts.peer_device == opts.gpu_ids[0]) {
+@@ -4507,6 +4662,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         if (impl_->mtp.loaded && impl_->mtp.gpu_slot == gi) gpu_moes.push_back({&impl_->mtp.moe, -1});
+ 
+         size_t reserve_b = (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
++        if (opts.parallel > 1) {
++            size_t keep = 0;
++            const size_t work_b = seats_work_layout(gi, nullptr, keep, err);
++            if (!work_b) return false;
++            reserve_b += work_b;
++        }
+         size_t avail_b = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
+         if (opts.vram_experts_cap_gib >= 0.0) {
+             size_t cap_b = (size_t)(opts.vram_experts_cap_gib * 1024.0 * 1024.0 * 1024.0);
+@@ -4611,12 +4772,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+     placement_.total_peer_experts = total_peer_exp;
+     placement_.total_moe_experts = total_moe_exp;
+     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
++    if (opts.parallel > 1 && !seats_work_buffers(err)) return false;
+ 
+     // Opportunistic BF16 dense prefill cache in leftover VRAM (never steals expert/KV headroom).
+     // Eliminates repeated per-chunk dequantization of quantized dense weights during long prefill.
+     for (int gi = 0; gi < n_gpus; ++gi) {
+         auto& g = impl_->gpus[(size_t)gi];
+-        if (!g.has_bf16_tc) continue;
++        if (!g.has_bf16_tc || opts.parallel > 1) continue;
+         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+         size_t fb = 0, tb = 0;
+         cudaMemGetInfo(&fb, &tb);
+@@ -4676,7 +4838,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         impl_->suffix_synced_len = 0;
+     }
+     if (!opts.mmproj_path.empty()) {
+-        if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err)) return false;
++        // Work space only while it looks at a picture (up to 1.4 GB), on the card with the most room.
++        int dev = opts.gpu_ids[0];
++        size_t most = 0;
++        for (int d : opts.gpu_ids) {
++            size_t f = 0, t = 0;
++            if (cudaSetDevice(d) == cudaSuccess && cudaMemGetInfo(&f, &t) == cudaSuccess && f > most) { most = f; dev = d; }
++        }
++        if (!impl_->mmproj.load(opts.mmproj_path, dev, err)) return false;
++        if (!opts.quiet) std::fprintf(stderr, "[nc] Pictures: GPU %d (%zu MiB free)\n", dev, most >> 20);
+         if (impl_->mmproj.config().projection_dim != cfg_.dim) {
+             err = "mmproj projection_dim (" + std::to_string(impl_->mmproj.config().projection_dim) +
+                   ") != model dim (" + std::to_string(cfg_.dim) + ")";
+@@ -4718,7 +4888,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+                      100.0 * (total_vram_exp + total_peer_exp) / total_moe_exp,
+                      total_peer_exp, placement_.expert_ram_gib);
+     }
+-    return pick_side_streams(err) && line_alloc(err);
++    return pick_side_streams(err) && (opts.parallel > 1 ? seats_start(err) : line_alloc(err));
++}
++
++// A stream whose kernels go before those of the prompts that are read at the same time (--parallel).
++static cudaError_t nc_first_stream(cudaStream_t* s) {
++#if defined(STRATA_USE_HIP)
++    return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
++#else
++    int least = 0, greatest = 0;
++    const cudaError_t e = cudaDeviceGetStreamPriorityRange(&least, &greatest);
++    return e == cudaSuccess ? cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, greatest) : e;
++#endif
+ }
+ 
+ // Two streams of one card do not always overlap: some pairs share a hardware queue, and then every change between them costs
+@@ -4727,7 +4908,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+ bool NcEngine::pick_side_streams(std::string& err) {
+     if (!impl_->ensure_kv_mapped(std::min(64, opts_.max_ctx), cfg_, opts_, stats_, err)) return false;
+     for (int gi = 0; gi < (int)impl_->gpus.size(); ++gi) {
+-        auto& g = impl_->gpus[(size_t)gi];
++        auto& g = impl_->seats ? impl_->seats->ctx[(size_t)gi] : impl_->gpus[(size_t)gi];
+         g.side_ok = true;
+         bool any = false;
+         for (const auto& bw : impl_->blocks) any = any || (bw.gpu_slot == gi && impl_->can_fork(g, bw, 1));
+@@ -4739,7 +4920,7 @@ bool NcEngine::pick_side_streams(std::string& err) {
+             for (int warm = 1; warm >= 0; --warm) {
+                 NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+                 const auto t0 = std::chrono::steady_clock::now();
+-                for (int i = 0; i < 12; ++i) if (!run_stage(gi, 0, 1, false, false, 0, stats_, err)) return false;
++                for (int i = 0; i < 12; ++i) if (!run_stage_on(g, impl_->gdp_states, impl_->dsa_caches, gi, 0, 1, false, false, 0, stats_, err)) return false;
+                 NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+                 out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 12.0;
+             }
+@@ -4753,7 +4934,7 @@ bool NcEngine::pick_side_streams(std::string& err) {
+             if (!ms(true, both)) return false;
+             if (both < 0.985 * apart) break;
+             bad.push_back(g.side_stream);
+-            NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.side_stream, cudaStreamNonBlocking));
++            NC_CUDA_CHECK(impl_->seats ? nc_first_stream(&g.side_stream) : cudaStreamCreateWithFlags(&g.side_stream, cudaStreamNonBlocking));
+         }
+         g.side_ok = tries < 6;
+         for (cudaStream_t s : bad) cudaStreamDestroy(s);
+@@ -4797,71 +4978,8 @@ void NcEngine::reset_state() {
+ 
+ bool NcEngine::save_prefix_checkpoint() {
+     line_flush();
+-    std::string err;
+-    if (cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return false;
+-    if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
+-    for (int i = 0; i < cur_pos_; ++i) {
+-        int t = active_tokens_[(size_t)i];
+-        if (t < 0 || impl_->prefix_kv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
+-    }
+-    if (impl_->mtp.loaded && (impl_->mtp.pos < 0 || impl_->mtp.pos > (int)impl_->prefix_kv.mtp_kv_tokens.size())) {
+-        return false;
+-    }
+-
+-    Impl::PrefixCheckpoint cp;
+-    cp.pos = cur_pos_;
+-    cp.mtp_pos = impl_->mtp.loaded ? impl_->mtp.pos : 0;
+-    cp.tokens = active_tokens_;
+-    if (impl_->mtp.loaded && cp.mtp_pos > 0) {
+-        cp.mtp_tokens.assign(impl_->prefix_kv.mtp_kv_tokens.begin(),
+-                             impl_->prefix_kv.mtp_kv_tokens.begin() + cp.mtp_pos);
+-    }
+-
+-    const size_t q_bytes = (size_t)cfg_.gdp_q_dim() * 3 * 2;
+-    const size_t k_bytes = (size_t)cfg_.gdp_k_dim() * 3 * 2;
+-    const size_t v_bytes = (size_t)cfg_.gdp_v_dim() * 3 * 2;
+-    const size_t s_bytes = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
+-    cp.gdp.resize((size_t)cfg_.num_gdp_layers);
+-
+-    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+-        const auto& bw = impl_->blocks[(size_t)b];
+-        if (bw.spec.mixer != MixerKind::GDP) continue;
+-        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+-        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+-        const auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+-        auto& snap = cp.gdp[(size_t)bw.spec.gdp_idx];
+-        snap.q_conv.resize(q_bytes);
+-        snap.k_conv.resize(k_bytes);
+-        snap.v_conv.resize(v_bytes);
+-        snap.ssm.resize(s_bytes);
+-        NC_CUDA_CHECK(cudaMemcpyAsync(snap.q_conv.data(), gs.q_conv, q_bytes, cudaMemcpyDeviceToHost, g.stream));
+-        NC_CUDA_CHECK(cudaMemcpyAsync(snap.k_conv.data(), gs.k_conv, k_bytes, cudaMemcpyDeviceToHost, g.stream));
+-        NC_CUDA_CHECK(cudaMemcpyAsync(snap.v_conv.data(), gs.v_conv, v_bytes, cudaMemcpyDeviceToHost, g.stream));
+-        NC_CUDA_CHECK(cudaMemcpyAsync(snap.ssm.data(),    gs.ssm,    s_bytes, cudaMemcpyDeviceToHost, g.stream));
+-    }
+-
+-    auto& gl = impl_->gpus.back();
+-    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+-    cp.saved_last_h.resize((size_t)cfg_.dim);
+-    NC_CUDA_CHECK(cudaMemcpyAsync(cp.saved_last_h.data(), gl.d_saved_last_h,
+-                                  (size_t)cfg_.dim * 2, cudaMemcpyDeviceToHost, gl.stream));
+-
+-    for (auto& g : impl_->gpus) {
+-        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+-        NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+-    }
+-
+-    for (auto& existing : impl_->checkpoints) {
+-        if (existing.pos == cp.pos && existing.tokens == cp.tokens) {
+-            existing = std::move(cp);
+-            return true;
+-        }
+-    }
+-    if (impl_->checkpoints.size() >= Impl::kMaxCheckpoints) {
+-        impl_->checkpoints.erase(impl_->checkpoints.begin());
+-    }
+-    impl_->checkpoints.push_back(std::move(cp));
+-    return true;
++    return impl_->snapshot(cfg_, cur_pos_, active_tokens_, impl_->prefix_kv, impl_->mtp.pos, impl_->gdp_states,
++                           impl_->gpus.back().d_saved_last_h, impl_->checkpoints, false);
+ }
+ 
+ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
+@@ -5066,9 +5184,13 @@ bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
+ // The blocks of one card for `chunk` tokens at `pos`, queued on its stream.  hist_row: where the state after each token is kept
+ // (record_gdp_hist), counted from the first token.
+ bool NcEngine::run_stage(int gi, int pos, int chunk, bool dump_chunk, bool allow_graph, int hist_row, NcStats& stats, std::string& err) {
++    return run_stage_on(impl_->gpus[(size_t)gi], impl_->gdp_states, impl_->dsa_caches, gi, pos, chunk, dump_chunk, allow_graph, hist_row, stats, err);
++}
++
++template <class Ctx, class Gdp, class Dsa>
++bool NcEngine::run_stage_on(Ctx& g, Gdp& gdp, Dsa& dsa, int gi, int pos, int chunk, bool dump_chunk, bool allow_graph, int hist_row, NcStats& stats, std::string& err) {
+     const int H = cfg_.dim;
+     const int R = cfg_.num_residuals;
+-    auto& g = impl_->gpus[(size_t)gi];
+     const int b0 = placement_.block_start[(size_t)gi];
+     const int b1 = placement_.block_end[(size_t)gi];
+     for (int b = b0; b < b1; ++b) {
+@@ -5096,10 +5218,10 @@ bool NcEngine::run_stage(int gi, int pos, int chunk, bool dump_chunk, bool allow
+                                  bw.attn_norm, g.d_normed,
+                                  chunk, H, R, cfg_.norm_eps, g.stream, pb, attn_q8);
+             if (spec.mixer == MixerKind::GDP) {
+-                impl_->run_gdp_mixer(g, bw.gdp, impl_->gdp_states[(size_t)spec.gdp_idx],
++                impl_->run_gdp_mixer(g, bw.gdp, gdp[(size_t)spec.gdp_idx],
+                                      cfg_, g.d_normed, g.d_mixer_out, chunk, attn_q8, hist_row);
+             } else {
+-                impl_->run_dsa_mixer(g, bw.dsa, impl_->dsa_caches[(size_t)spec.dsa_idx],
++                impl_->run_dsa_mixer(g, bw.dsa, dsa[(size_t)spec.dsa_idx],
+                                      cfg_, g.d_normed, g.d_mixer_out, pos, chunk, attn_q8);
+             }
+ 
+@@ -5316,6 +5438,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+             int copied = 0;
+         };
+         std::vector<Handoff> handoffs((size_t)n_gpus - 1);
++        std::vector<int> cuts;                       // the pieces' sizes, set by the first card (under `mutex`)
++        auto* seats = impl_->seats.get();
+         std::vector<NcStats> stage_stats((size_t)n_gpus);
+         std::vector<std::thread> workers;
+         workers.reserve((size_t)n_gpus - 1);
+@@ -5345,18 +5469,22 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+             auto& stats = stage_stats[(size_t)gi];
+             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+             for (int done = 0, number = 1; done < T; ++number) {
+-                const int chunk = std::min(T - done, piece);
++                if (gi > 0 && !wait_for(handoffs[(size_t)gi - 1].ready, number)) return true;
++                int chunk = 0;
++                {
++                    std::lock_guard<std::mutex> lock(mutex);
++                    if (gi == 0) cuts.push_back(std::min({T - done, piece, seats && seats->writing() ? NcGate::PIECE : piece}));
++                    chunk = cuts[(size_t)number - 1];
++                }
+                 const bool dump_chunk = do_dump && done == 0;
+                 if (gi == 0) {
+                     if (!embed_chunk(g, done, chunk, number & 1, dump_chunk, err)) return false;
+                 } else if (impl_->stage_links[(size_t)gi - 1].s_in) {
+                     auto& input = handoffs[(size_t)gi - 1];
+-                    if (!wait_for(input.ready, number)) return true;
+                     if (!impl_->stage_links[(size_t)gi - 1].take(number, g.d_streams, chunk * R, H, g.stream, err)) return false;
+                     publish(input.copied, number);
+                 } else {
+                     auto& input = handoffs[(size_t)gi - 1];
+-                    if (!wait_for(input.ready, number)) return true;
+                     auto& prev = impl_->gpus[(size_t)gi - 1];
+                     const size_t bytes = (size_t)chunk * R * H * sizeof(float);
+                     NC_CUDA_CHECK(cudaMemcpyPeerAsync(g.d_streams, g.dev_id, prev.d_streams, prev.dev_id,
+@@ -5367,15 +5495,22 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
+                 if (dump_chunk && gi > 0) impl_->dump_f32_device(gi, g.d_streams, (size_t)chunk * R * H,
+                     opts_.dump_taps_dir + "/stage_" + std::to_string(gi) + "_input.bin");
+                 if (gi == n_gpus - 1) record_trunk(done, chunk);
++                NcGate* gate = seats && seats->writing() ? &seats->gate[(size_t)gi] : nullptr;
++                if (gate) {                          // one piece at a time, once it is here, behind the tokens that are waiting
++                    if (gi > 0 && impl_->stage_links[(size_t)gi - 1].s_in) nc_wait_quietly(impl_->stage_links[(size_t)gi - 1].ev_in[number % Impl::StageLink::PIECES]);
++                    nc_wait_quietly(gate->ev_piece);
++                    std::lock_guard<std::recursive_mutex> lock(gate->mu);
++                    NC_CUDA_CHECK(cudaStreamWaitEvent(g.stream, gate->ev_token, 0));
++                }
+                 if (!run_stage(gi, base_pos + done, chunk, dump_chunk, false, 0, stats, err)) return false;
+-                if (gi == n_gpus - 1) {
+-                    if (!finish_chunk(g, done, chunk, stats, err)) return false;
+-                } else if (impl_->stage_links[(size_t)gi].s_out) {
++                if (gi == n_gpus - 1 && !finish_chunk(g, done, chunk, stats, err)) return false;
++                if (gate) NC_CUDA_CHECK(cudaEventRecord(gate->ev_piece, g.stream));
++                if (gi < n_gpus - 1 && impl_->stage_links[(size_t)gi].s_out) {
+                     auto& output = handoffs[(size_t)gi];
+                     if (!wait_for(output.copied, number - Impl::StageLink::PIECES)) return true;
+                     if (!impl_->stage_links[(size_t)gi].send(number, g.d_streams, chunk * R, H, g.stream, err)) return false;
+                     publish(output.ready, number);
+-                } else {
++                } else if (gi < n_gpus - 1) {
+                     auto& output = handoffs[(size_t)gi];
+                     NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+                     publish(output.ready, number);
+@@ -5727,6 +5862,7 @@ bool NcEngine::line_usable(const NcSamplingParams* sp) const {
+ }
+ 
+ #include "nc_line.inc"
++#include "nc_seats.inc"
+ 
+ bool NcEngine::has_mmproj() const {
+     return impl_ && impl_->mmproj.is_loaded();
+diff --git a/engine/src/nemochonk/nc_engine.hpp b/engine/src/nemochonk/nc_engine.hpp
+index edd5b7d..e97343e 100644
+--- a/engine/src/nemochonk/nc_engine.hpp
++++ b/engine/src/nemochonk/nc_engine.hpp
+@@ -33,6 +33,7 @@ struct NcEngineOpts {
+     bool prefill_pipeline = false;       // overlap prompt chunks across layer-split GPUs (peer access, or through main memory)
+     std::vector<int> layer_split;        // blocks per GPU (--layer-split 6,5,5,..); empty = by free VRAM
+     int draft_line = 0;                  // --draft-line: drafts under way behind the current token over 3 or more GPUs (nc_line.hpp), 0 = off
++    int parallel = 1;                    // --parallel: conversations at the same time over 3 or more GPUs (nc_seats.hpp), 1 = one after the other
+     bool card_dispatch = true;           // --card-dispatch 0|1: layers with all experts on their card pick them there, without the host
+     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
+     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
+@@ -371,6 +372,22 @@ public:
+     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
+                          std::vector<int>& out_tokens, std::string& err, int max_drafts = -1);
+ 
++    // Several conversations at the same time (--parallel N, nc_seats.hpp).  A request takes a seat; between seat_read_begin and
++    // seat_read_end the calls above work on that seat (one request reads at a time); then seat_write has the answer written while
++    // others read or write, and seat_next hands out its tokens.  Any thread may call these.
++    int  seats() const { return std::max(1, opts_.parallel); }
++    int  seat_take(const std::vector<int>& prompt);      // the seat that suits the prompt best; waits, in order of arrival, until one is free
++    void seat_release(int seat);
++    void seat_read_begin(int seat);
++    void seat_read_end(int seat);
++    bool seat_write(int seat, int first_token, const NcSamplingParams& sp, uint64_t seed, int max_new, int stop_token, std::string& err);
++    bool seat_next(int seat, std::vector<int>& tokens, std::string& err);   // waits; false = no more tokens (err says so if something broke)
++    void seat_stop(int seat);                            // ends the writing and returns when the seat is at rest
++    bool seat_save(int seat);                            // a checkpoint of a seat that does not write
++    NcStats seat_stats(int seat) const;
++    int  seat_pos(int seat) const;
++    bool seat_busy(int seat) const;                  // held by a request
++
+     const NcConfig& config() const { return cfg_; }
+     const NcPlacementSummary& placement() const { return placement_; }
+     const NcStats& stats() const { return stats_; }
+@@ -391,8 +408,11 @@ private:
+                             std::string& err);
+ 
+     bool run_stage(int gi, int pos, int chunk, bool dump_chunk, bool allow_graph, int hist_row, NcStats& stats, std::string& err);
++    template <class Ctx, class Gdp, class Dsa>
++    bool run_stage_on(Ctx& g, Gdp& gdp, Dsa& dsa, int gi, int pos, int chunk, bool dump_chunk, bool allow_graph, int hist_row, NcStats& stats, std::string& err);
+ 
+     bool pick_side_streams(std::string& err);
++    bool head4_alloc(std::string& err);
+ 
+     // --draft-line (nc_line.hpp)
+     bool line_alloc(std::string& err);
+@@ -408,6 +428,29 @@ private:
+     bool line_step(int last_token, const NcSamplingParams* sp, std::mt19937_64* rng, std::vector<int>& out_tokens, std::string& err);
+     void line_flush();
+ 
++    // --parallel (nc_seats.hpp)
++    bool seats_alloc(std::string& err);
++    size_t seats_work_layout(int gi, uint8_t* base, size_t& keep, std::string& err);
++    bool seats_work_buffers(std::string& err);
++    bool seats_start(std::string& err);
++    void seats_free();
++    void seats_loop();
++    void seats_helper(int which);
++    void seats_fail(const std::string& what);
++    std::string seats_error() const;
++    bool seats_slot_free();
++    bool seats_drafts(bool& moved, std::string& err);
++    void seat_swap(int seat);
++    bool seat_part(int gi, int slot, NcStats& stats, std::string& err);
++    bool seat_push(int seat, int tok, int restore, int row, bool end, bool copied, std::string& err);
++    bool seat_poll(int seat, bool& moved, std::string& err);
++    bool seat_last(int seat, std::string& err);
++    bool seat_result(int seat, std::string& err);
++    bool seat_finish(int seat, bool& moved, std::string& err);
++    const void* seat_state_before(int seat, int pos, int known);
++    bool seat_mtp(int seat, int q, const void* h, void* out, bool guess, std::string& err);
++    bool seat_draft(int seat, std::string& err);
++
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
+     NcConfig cfg_;
+diff --git a/engine/src/nemochonk/nc_http_server.hpp b/engine/src/nemochonk/nc_http_server.hpp
+index 398ac7f..683ccd8 100644
+--- a/engine/src/nemochonk/nc_http_server.hpp
++++ b/engine/src/nemochonk/nc_http_server.hpp
+@@ -7,6 +7,7 @@
+ #include "nc_sampling.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdint>
+@@ -18,6 +19,8 @@
+ #include <random>
+ #include <sstream>
+ #include <string>
++#include <thread>
++#include <utility>
+ #include <vector>
+ 
+ #ifdef _WIN32
+@@ -649,6 +652,36 @@ inline bool nc_http_should_split_prefix(bool has_images, int split_pos, int cach
+     return !has_images && split_pos > cache_n && split_pos < prompt_len;
+ }
+ 
++// The seat a request holds (--parallel), given back whatever happens.
++struct NcSeatHold {
++    NcEngine& eng;
++    const bool on;
++    int  no = -1;
++    bool reading = false;
++    explicit NcSeatHold(NcEngine& e) : eng(e), on(e.seats() > 1) {}
++    NcSeatHold(const NcSeatHold&) = delete;
++    NcSeatHold& operator=(const NcSeatHold&) = delete;
++    ~NcSeatHold() { if (no >= 0) done(false); }
++    void take(const std::vector<int>& prompt) {
++        no = eng.seat_take(prompt);
++        eng.seat_read_begin(no);
++        reading = true;
++    }
++    void read_done() {
++        if (reading) eng.seat_read_end(no);
++        reading = false;
++    }
++    NcStats done(bool save) {
++        read_done();
++        eng.seat_stop(no);
++        if (save) eng.seat_save(no);
++        const NcStats st = eng.seat_stats(no);
++        eng.seat_release(no);
++        no = -1;
++        return st;
++    }
++};
++
+ inline int run_openai_http_server(NcEngine& eng,
+                                   const TekkenTokenizer& tok,
+                                   const NcEngineOpts& opts,
+@@ -720,17 +753,9 @@ inline int run_openai_http_server(NcEngine& eng,
+     }
+     std::fflush(stderr);
+ 
+-    uint64_t req_counter = 0;
++    std::atomic<uint64_t> req_counter{0};
+ 
+-    for (;;) {
+-        sockaddr_in cli_addr{};
+-#ifdef _WIN32
+-        int cli_len = sizeof(cli_addr);
+-#else
+-        socklen_t cli_len = sizeof(cli_addr);
+-#endif
+-        nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
+-        if (cli == NC_INVALID_SOCK) continue;
++    auto handle = [&](nc_sock_t cli) {
+         int nodelay = 1;
+         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+ #ifdef _WIN32
+@@ -746,7 +771,7 @@ inline int run_openai_http_server(NcEngine& eng,
+         HttpRequest req;
+         if (!read_http_request(cli, req)) {
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         std::string req_origin;
+@@ -760,7 +785,7 @@ inline int run_openai_http_server(NcEngine& eng,
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
+             send_str(cli, resp);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
+@@ -777,17 +802,29 @@ inline int run_openai_http_server(NcEngine& eng,
+                 << ",\"requests_served\":" << req_counter << "}";
+             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         if (req.method == "GET" && req.path == "/props") {
+             std::ostringstream oss;
+             oss << "{\"default_generation_settings\":{\"n_ctx\":" << opts.max_ctx
+-                << "},\"total_slots\":1,\"arch\":\"nemochonk\",\"model_path\":\""
+-                << json_escape(model_id) << "\"}";
++                << "},\"total_slots\":" << eng.seats() << ",\"arch\":\"nemochonk\",\"model_path\":\""
++                << json_escape(model_id) << "\",\"model_alias\":\"" << json_escape(model_id) << "\",\"build_info\":\"strata-nemochonk\"}";
++            send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
++            nc_close_sock(cli);
++            return;
++        }
++
++        if (req.method == "GET" && req.path == "/slots") {       // who is busy, in llama-server's form
++            std::ostringstream oss;
++            for (int k = 0; k < eng.seats(); ++k) {
++                oss << (k ? "," : "[") << "{\"id\":" << k << ",\"n_ctx\":" << opts.max_ctx
++                    << ",\"is_processing\":" << (eng.seat_busy(k) ? "true" : "false") << "}";
++            }
++            oss << "]";
+             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
+@@ -796,13 +833,13 @@ inline int run_openai_http_server(NcEngine& eng,
+                 << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"strata-nemochonk\"}]}";
+             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
+             send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}", cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         JVal jreq;
+@@ -810,14 +847,14 @@ inline int run_openai_http_server(NcEngine& eng,
+         if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
+             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+ 
+         const JVal* jmsgs = jreq.get("messages");
+         if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
+             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+         if (const JVal* jrf = jreq.get("response_format"); jrf && jrf->type != JVal::Null) {
+             const bool is_text = (jrf->type == JVal::Obj && jrf->get("type") && jrf->get("type")->as_str() == "text");
+@@ -826,7 +863,7 @@ inline int run_openai_http_server(NcEngine& eng,
+                     "{\"error\":{\"message\":\"response_format is not supported by standalone --port; use serve.server for structured outputs\",\"type\":\"invalid_request_error\"}}",
+                     cors_hdrs);
+                 nc_close_sock(cli);
+-                continue;
++                return;
+             }
+         }
+ 
+@@ -900,21 +937,38 @@ inline int run_openai_http_server(NcEngine& eng,
+         }
+ 
+         std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
+-        if ((int)prompt_ids.size() >= opts.max_ctx) {
++        // Pictures come first: one takes seconds, and meanwhile others may read and write.
++        const bool has_images = !image_urls.empty() && eng.has_mmproj();
++        std::vector<std::pair<std::vector<uint16_t>, int>> pictures;    // embeddings, tokens
++        int picture_tokens = 0;
++        for (size_t i = 0; has_images && i < image_urls.size(); ++i) {
++            static std::mutex one_at_a_time;         // there is memory for one
++            std::lock_guard<std::mutex> lk(one_at_a_time);
++            std::string why;
++            pictures.emplace_back();
++            if (!eng.encode_image_url(image_urls[i], pictures.back().first, pictures.back().second, why)) {
++                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(why) + "\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
++                nc_close_sock(cli);
++                return;
++            }
++            picture_tokens += pictures.back().second + 1;     // and [IMG_END]
++        }
++        if ((int)prompt_ids.size() + picture_tokens >= opts.max_ctx) {
+             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+-        int room = opts.max_ctx - (int)prompt_ids.size();
++        int room = opts.max_ctx - (int)prompt_ids.size() - picture_tokens;
+         if (max_tokens > room) max_tokens = room;
+ 
+-        ++req_counter;
++        const uint64_t req_no = ++req_counter;
+         const int64_t created_ts = std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch()).count();
+-        std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
++        std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_no);
+ 
+         std::string err;
+-        const bool has_images = !image_urls.empty() && eng.has_mmproj();
++        NcSeatHold seat(eng);                        // --parallel: this request's conversation
++        if (seat.on) seat.take(prompt_ids);
+         // Pictures are not in prompt_ids, so a reused text prefix would skip them (the image path needs cache_n == 0): start a picture request fresh (#11017).
+         const int cache_n = nc_http_should_reuse_prefix(has_images)
+                                 ? eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err)
+@@ -922,7 +976,7 @@ inline int run_openai_http_server(NcEngine& eng,
+         if (cache_n < 0) {
+             send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+             nc_close_sock(cli);
+-            continue;
++            return;
+         }
+         const int delta_n = (int)prompt_ids.size() - cache_n;
+         eng.reset_stats();
+@@ -942,28 +996,25 @@ inline int run_openai_http_server(NcEngine& eng,
+             if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
+                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                 nc_close_sock(cli);
+-                continue;
++                return;
+             }
+             eng.save_prefix_checkpoint();
+             if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
+                                         temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                 nc_close_sock(cli);
+-                continue;
++                return;
+             }
+         } else {
+-            if (!image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
++            if (has_images && cache_n == 0) {
+                 int inst_split = 1;
+                 for (int i = (int)prompt_ids.size() - 1; i >= 0; --i) {
+                     if (prompt_ids[(size_t)i] == TekkenTokenizer::ID_INST) { inst_split = i + 1; break; }
+                 }
+                 bool img_ok = eng.forward_tokens(prompt_ids.data(), inst_split, false, nullptr, nullptr, err);
+-                for (const auto& u : image_urls) {
++                for (const auto& [img_bf16, img_toks] : pictures) {
+                     if (!img_ok) break;
+-                    std::vector<uint16_t> img_bf16;
+-                    int img_toks = 0;
+-                    img_ok = eng.encode_image_url(u, img_bf16, img_toks, err) &&
+-                             eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err);
++                    img_ok = eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err);
+                     if (img_ok) {
+                         const int img_end_id = 13; // [IMG_END]
+                         img_ok = eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err);
+@@ -976,18 +1027,19 @@ inline int run_openai_http_server(NcEngine& eng,
+                 if (!img_ok) {
+                     send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                     nc_close_sock(cli);
+-                    continue;
++                    return;
+                 }
+             } else if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
+                                                temp, top_p, min_p, top_k, rng(), &next_id, err)) {
+                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
+                 nc_close_sock(cli);
+-                continue;
++                return;
+             }
+         }
+         auto t_pp1 = std::chrono::steady_clock::now();
+         double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
+         if ((int)prompt_ids.size() >= 16) eng.save_prefix_checkpoint();
++        seat.read_done();                            // the next prompt may be read while this answer is written
+ 
+         bool client_alive = true;
+         if (stream) {
+@@ -1008,7 +1060,7 @@ inline int run_openai_http_server(NcEngine& eng,
+             }
+         }
+ 
+-        eng.reset_stats();
++        if (!seat.on) eng.reset_stats();
+         auto t_tg0 = std::chrono::steady_clock::now();
+         bool in_think = false;
+         bool in_tool_call = false;
+@@ -1038,7 +1090,7 @@ inline int run_openai_http_server(NcEngine& eng,
+             }
+             OutToolCall tc;
+             const size_t idx = tool_calls_acc.size();
+-            tc.id = "call_nc_" + std::to_string(req_counter) + "_" + std::to_string(idx);
++            tc.id = "call_nc_" + std::to_string(req_no) + "_" + std::to_string(idx);
+             tc.name = std::move(cur_call_name);
+             tc.arguments = cur_call_args.empty() ? "{}" : std::move(cur_call_args);
+             cur_call_name.clear();
+@@ -1188,7 +1240,16 @@ inline int run_openai_http_server(NcEngine& eng,
+             return gen_cnt < max_tokens;
+         };
+ 
+-        while (client_alive && gen_cnt < max_tokens) {
++        if (seat.on && client_alive && consume_token(next_id)) {
++            bool more = eng.seat_write(seat.no, next_id, NcSamplingParams{temp, top_p, min_p, top_k}, rng(), max_tokens - gen_cnt,
++                                       TekkenTokenizer::ID_EOS, err);
++            std::vector<int> toks;
++            while (more && (more = eng.seat_next(seat.no, toks, err))) {
++                for (size_t i = 0; i < toks.size() && more; ++i) more = consume_token(toks[i]) && client_alive;
++            }
++            if (!err.empty()) std::fprintf(stderr, "[nc-http] decode error: %s\n", err.c_str());
++        }
++        while (!seat.on && client_alive && gen_cnt < max_tokens) {
+             if (!consume_token(next_id)) break;
+             if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+                 std::vector<int> step_toks;
+@@ -1231,14 +1292,14 @@ inline int run_openai_http_server(NcEngine& eng,
+         }
+ 
+         auto t_tg1 = std::chrono::steady_clock::now();
+-        if (gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
++        if (!seat.on && gen_cnt > 0 && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
++        const NcStats st = seat.on ? seat.done(gen_cnt > 0) : eng.stats();   // before the end of the answer goes out: what follows it finds the seat free
+         double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
+-        const int pp_total_n = (int)prompt_ids.size();
+-        const int pp_n = delta_n;
++        const int pp_total_n = (int)prompt_ids.size() + picture_tokens;
++        const int pp_n = delta_n + picture_tokens;
+         const int pred_n = std::max(0, gen_cnt - 1);
+         const double pp_tps = (double)pp_n / std::max(pp_ms / 1000.0, 1e-9);
+         const double tg_tps = (double)pred_n / std::max(tg_ms / 1000.0, 1e-9);
+-        const auto& st = eng.stats();
+         const double hit_pct = st.total_expert_lookups > 0
+             ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
+         const double mtp_pct = st.mtp_drafted > 0
+@@ -1297,10 +1358,23 @@ inline int run_openai_http_server(NcEngine& eng,
+ 
+         std::fprintf(stderr,
+             "[nc-http] #%llu %s pp=%d (%.1f tok/s) tg=%d (%.2f tok/s) hit=%.1f%% mtp=%.1f%% finish=%s\n",
+-            (unsigned long long)req_counter, stream ? "SSE" : "JSON",
++            (unsigned long long)req_no, stream ? "SSE" : "JSON",
+             pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
+         std::fflush(stderr);
+         nc_close_sock(cli);
++    };
++
++    for (;;) {
++        sockaddr_in cli_addr{};
++#ifdef _WIN32
++        int cli_len = sizeof(cli_addr);
++#else
++        socklen_t cli_len = sizeof(cli_addr);
++#endif
++        nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
++        if (cli == NC_INVALID_SOCK) continue;
++        if (eng.seats() == 1) handle(cli);
++        else std::thread([&handle, cli] { handle(cli); }).detach();
+     }
+ 
+     nc_close_sock(srv);
+diff --git a/engine/src/nemochonk/nc_kernels.cuh b/engine/src/nemochonk/nc_kernels.cuh
+index 1c0b2cf..7895516 100644
+--- a/engine/src/nemochonk/nc_kernels.cuh
++++ b/engine/src/nemochonk/nc_kernels.cuh
+@@ -154,6 +154,8 @@ void nc_linear_f32(cublasHandle_t handle,
+                    size_t scratch_elems = 0);
+ 
+ bool nc_can_cache_linear_bf16(const NcLinearWeight& W);
++// true: nc_kquant_linear multiplies a Q8_0 matrix of this shape straight from its packed form (cards with BF16 tensor cores)
++bool nc_q8_direct(int N, int K);
+ void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cudaStream_t stream);
+ 
+ // ---- K-Quant DP4A / Prefill Dequant / MoE K-Quant CUDA API (nc_kquant_kernels.cu) ----
+diff --git a/engine/src/nemochonk/nc_kquant_kernels.cu b/engine/src/nemochonk/nc_kquant_kernels.cu
+index 00cd09e..b34ba49 100644
+--- a/engine/src/nemochonk/nc_kquant_kernels.cu
++++ b/engine/src/nemochonk/nc_kquant_kernels.cu
+@@ -1445,6 +1445,8 @@ void nc_dequant_to_f32(NcQuantType qt, const uint8_t* src, float* dst,
+     launch_dequant_t<float>(qt, src, dst, total_elems, stream);
+ }
+ 
++bool nc_q8_direct(int N, int K) { return (K & 255) == 0 && N >= NC_Q8_TC_MIN_ROWS; }
++
+ void nc_kquant_linear(cublasHandle_t handle,
+                       const __nv_bfloat16* A, const uint8_t* A_act_img,
+                       const NcLinearWeight& W, __nv_bfloat16* C, int M,
+@@ -1483,9 +1485,9 @@ void nc_kquant_linear(cublasHandle_t handle,
+         __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
+         __half* c_f16 = a_f16 + (int64_t)M * K;
+         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
+-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
++        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                      W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
+-                     c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++                     c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_kquant_linear f16");
+         k_kq_f16_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f16, C, (int64_t)M * N);
+         return;
+     }
+@@ -1504,9 +1506,9 @@ void nc_kquant_linear(cublasHandle_t handle,
+         k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+         float alpha = 1.0f, beta = 0.0f;
+         cublasSetStream(handle, stream);
+-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
++        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                      W.raw, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+-                     c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
++                     c_f32, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_kquant_linear f32");
+         k_kq_f32_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f32, C, (int64_t)M * N);
+         return;
+     }
+@@ -1537,7 +1539,7 @@ void nc_kquant_linear(cublasHandle_t handle,
+     cudaGetDevice(&dev);
+     const bool has_bf16_tc = nc_device_has_bf16_tc(dev);
+     const bool fp32_pf = nc_use_fp32_prefill(dev);
+-    if (has_bf16_tc && W.qtype == NcQuantType::Q8_0 && (K & 255) == 0 && N >= NC_Q8_TC_MIN_ROWS) {
++    if (has_bf16_tc && W.qtype == NcQuantType::Q8_0 && nc_q8_direct(N, K)) {
+         launch_q8_linear(A, W.raw, C, M, N, K, stream);
+         return;
+     }
+@@ -1554,9 +1556,9 @@ void nc_kquant_linear(cublasHandle_t handle,
+     cublasSetStream(handle, stream);
+     if (has_bf16_tc) {
+         nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
+-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
++        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
+-                     C, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++                     C, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_kquant_linear bf16");
+     } else if (fp32_pf) {
+         float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+         float* a_f32 = w_f32 + (int64_t)N * K;
+@@ -1573,9 +1575,9 @@ void nc_kquant_linear(cublasHandle_t handle,
+         __half* c_f16 = a_f16 + (int64_t)M * K;
+         nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
+         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
+-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
++        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                      w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
+-                     c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++                     c_f16, CUDA_R_16F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_kquant_linear to f16");
+         k_kq_f16_to_bf16<<<((int64_t)M * N + 255) / 256, 256, 0, stream>>>(c_f16, C, (int64_t)M * N);
+     }
+ }
+@@ -1615,9 +1617,9 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
+         }
+         __half* a_f16 = reinterpret_cast<__half*>(deq_scratch);
+         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
+-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
++        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                      W.raw, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
+-                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_kquant_linear_f32 f16");
+         return;
+     }
+     if (W.qtype == NcQuantType::F32) {
+@@ -1634,9 +1636,9 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
+         k_kq_bf16_to_f32<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f32, (int64_t)M * K);
+         float alpha = 1.0f, beta = 0.0f;
+         cublasSetStream(handle, stream);
+-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
++        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                      W.raw, CUDA_R_32F, K, a_f32, CUDA_R_32F, K, &beta,
+-                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
++                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_kquant_linear_f32 f32");
+         return;
+     }
+ 
+@@ -1679,9 +1681,9 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
+     cublasSetStream(handle, stream);
+     if (has_bf16_tc) {
+         nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
+-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
++        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
+-                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_kquant_linear_f32 bf16");
+     } else if (fp32_pf) {
+         float* w_f32 = reinterpret_cast<float*>(deq_scratch);
+         float* a_f32 = w_f32 + (int64_t)N * K;
+@@ -1695,9 +1697,9 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
+         __half* a_f16 = w_f16 + (int64_t)N * K;
+         nc_dequant_to_f16(W.qtype, W.raw, w_f16, (int64_t)N * K, stream);
+         k_kq_bf16_to_f16<<<((int64_t)M * K + 255) / 256, 256, 0, stream>>>(A, a_f16, (int64_t)M * K);
+-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
++        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                      w_f16, CUDA_R_16F, K, a_f16, CUDA_R_16F, K, &beta,
+-                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++                     C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_kquant_linear_f32 to f16");
+     }
+ }
+ 
+diff --git a/engine/src/nemochonk/nc_line.inc b/engine/src/nemochonk/nc_line.inc
+index 261b2d0..1dcf454 100644
+--- a/engine/src/nemochonk/nc_line.inc
++++ b/engine/src/nemochonk/nc_line.inc
+@@ -1,5 +1,23 @@
+ // nc_line.inc - Rolling drafts over several cards: the NcEngine side of nc_line.hpp (included by nc_engine.cu).
+ 
++// The output matrix once more in 4 bits: the first of two looks for the next token, and the drafter's only one.
++bool NcEngine::head4_alloc(std::string& err) {
++    auto& gl = impl_->gpus.back();
++    const auto& ow = gl.output_w;
++    size_t free_b = 0, total_b = 0;
++    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
++    NC_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
++    if (ow.qtype == NcQuantType::Q8_0 && ow.raw && (ow.K & 31) == 0 && free_b > nc_head4_bytes(ow.N, ow.K) + ((size_t)640 << 20)) {
++        auto& hs = impl_->head;
++        if (!(impl_->d_head4 = gl.dev_alloc<uint8_t>(nc_head4_bytes(ow.N, ow.K), err)) || !(hs.d_best = gl.dev_alloc<float>(64, err)) || !(hs.d_cnt = gl.dev_alloc<int32_t>(16, err)) ||
++            !(hs.d_sel = gl.dev_alloc<int32_t>(NcHeadScratch::CAP + 64, err)) || !(hs.d_val = gl.dev_alloc<float>(NcHeadScratch::CAP, err))) return false;
++        nc_head4_build(ow, impl_->d_head4, gl.stream);
++        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
++    }
++    std::fprintf(stderr, "[nc]   drafts: output matrix %s, %zu MiB free on the last card\n", impl_->d_head4 ? "in 8 and 4 bits" : "in 8 bits", free_b >> 20);
++    return true;
++}
++
+ bool NcEngine::line_alloc(std::string& err) {
+     auto& ln = impl_->line;
+     const int n = (int)impl_->gpus.size(), H = cfg_.dim, R = cfg_.num_residuals;
+@@ -20,19 +38,7 @@ bool NcEngine::line_alloc(std::string& err) {
+             NC_CUDA_CHECK(cudaEventCreateWithFlags(&ln.ev[(size_t)g][(size_t)i], cudaEventDisableTiming));
+         }
+     }
+-    // The output matrix once more in 4 bits: the first of two looks for the next token, and the drafter's only one.
+-    const auto& ow = gl.output_w;
+-    size_t free_b = 0, total_b = 0;
+-    NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+-    NC_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+-    if (ow.qtype == NcQuantType::Q8_0 && ow.raw && (ow.K & 31) == 0 && free_b > nc_head4_bytes(ow.N, ow.K) + ((size_t)640 << 20)) {
+-        auto& hs = impl_->head;
+-        if (!(impl_->d_head4 = gl.dev_alloc<uint8_t>(nc_head4_bytes(ow.N, ow.K), err)) || !(hs.d_best = gl.dev_alloc<float>(64, err)) || !(hs.d_cnt = gl.dev_alloc<int32_t>(16, err)) ||
+-            !(hs.d_sel = gl.dev_alloc<int32_t>(NcHeadScratch::CAP + 64, err)) || !(hs.d_val = gl.dev_alloc<float>(NcHeadScratch::CAP, err))) return false;
+-        nc_head4_build(ow, impl_->d_head4, gl.stream);
+-        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+-    }
+-    std::fprintf(stderr, "[nc]   draft line: output matrix %s, %zu MiB free on the last card\n", impl_->d_head4 ? "in 8 and 4 bits" : "in 8 bits", free_b >> 20);
++    if (!head4_alloc(err)) return false;
+     ln.helper = std::thread([this] { line_helper(); });
+     ln.ready = true;
+     return true;
+@@ -52,7 +58,7 @@ void NcEngine::line_free() {
+     ln.h.clear(); ln.ev.clear();
+     ln.d_h = ln.d_chain = nullptr;                  // GpuCtx::allocs owns them
+     impl_->d_head4 = nullptr;
+-    impl_->two_looks_h = nullptr;
++    std::fill(impl_->two_looks_h.begin(), impl_->two_looks_h.end(), nullptr);
+     ln.ready = ln.active = false;
+     ln.quit = false;
+ }
+@@ -153,7 +159,7 @@ bool NcEngine::line_last(std::string& err) {
+     __nv_bfloat16* h = ln.d_h + (size_t)slot * H;
+     nc_wide_read_rmsnorm(gl.d_streams, gl.d_readout_logit, gl.d_final_norm_w, h, 1, H, cfg_.num_residuals, cfg_.norm_eps, gl.stream, cfg_.is_gguf, q8);
+     if (impl_->d_head4 && q8) {
+-        if (!impl_->row_two_looks(gl, h, q8, ln.sp, err)) return false;
++        if (!impl_->row_two_looks(gl, 0, h, q8, ln.sp, err)) return false;
+     } else {
+         nc_linear_f32(gl.cublas, h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, q8, gl.d_act_q8, gl.fp8_deq_elems);
+         if (!impl_->row_queue(gl, 0, V, ln.sp, err)) return false;
+diff --git a/engine/src/nemochonk/nc_main.cpp b/engine/src/nemochonk/nc_main.cpp
+index 641ecea..d490fa2 100644
+--- a/engine/src/nemochonk/nc_main.cpp
++++ b/engine/src/nemochonk/nc_main.cpp
+@@ -124,6 +124,8 @@ void print_usage() {
+         "  --layer-split A,B,..   Blocks per GPU with --gpus 2 or more (default: by free VRAM)\n"
+         "  --draft-line N         With --gpus 3 or more: up to N (1-8) drafts follow each token through the GPUs\n"
+         "                         while it is still under way (default: 0 = verify them in one pass)\n"
++        "  --parallel N           With --port and --draft-line: up to N (1-8) conversations at the same time, each with its own\n"
++        "                         context of --ctx tokens (default: 1 = one request after the other)\n"
+         "  --card-dispatch 0|1    Layers with all experts on their GPU pick them there, without the host (default: 1)\n"
+         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
+         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
+@@ -800,6 +802,7 @@ int main(int argc, char** argv) {
+         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
+         else if (a == "--layer-split") opts.layer_split = parse_csv_ints(nx());
+         else if (a == "--draft-line") opts.draft_line = std::max(0, std::min(8, std::atoi(nx().c_str())));
++        else if (a == "--parallel") opts.parallel = std::max(1, std::min(8, std::atoi(nx().c_str())));
+         else if (a == "--card-dispatch") opts.card_dispatch = std::atoi(nx().c_str()) != 0;
+         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
+         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
+@@ -908,6 +911,15 @@ int main(int argc, char** argv) {
+     // Load tokenizer when needed
+     TekkenTokenizer tok;
+     std::string err;
++    if (opts.parallel > 1) {
++        if (http_port <= 0) { std::fprintf(stderr, "ERROR: --parallel needs --port\n"); return 2; }
++        // More streams per card than the driver has queues for by default would wait for each other.
++#ifdef _WIN32
++        if (!std::getenv("CUDA_DEVICE_MAX_CONNECTIONS")) _putenv_s("CUDA_DEVICE_MAX_CONNECTIONS", "32");
++#else
++        setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
++#endif
++    }
+     if (!do_serve && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
+         auto tt0 = std::chrono::steady_clock::now();
+         if (!tok.load_auto(opts.model_dir, err)) {
+diff --git a/engine/src/nemochonk/nc_seats.hpp b/engine/src/nemochonk/nc_seats.hpp
+new file mode 100644
+index 0000000..a1e6857
+--- /dev/null
++++ b/engine/src/nemochonk/nc_seats.hpp
+@@ -0,0 +1,207 @@
++// nc_seats.hpp - Several conversations at the same time over several cards (--parallel N).
++//
++// Every conversation has a seat: its own context, recurrent states, drafter context and checkpoints.  One request at a time
++// reads its prompt (forward_tokens and the other calls work on the seat that seat_read_begin has put in place).  Meanwhile the
++// seats that write share the line of cards: every token is a pass of its own, as in nc_line.hpp, and the passes of all seats run
++// through the cards one behind the other.  A seat that writes alone fills the line with drafts, several fill it with certain
++// tokens and few drafts.  Reading and writing have their own working buffers and streams on every card, and the streams of the
++// writers go first.
++//
++// Threads: seats_loop() pushes the passes and looks after the first card, the last card, the drafter and the sampling, two
++// helpers queue the work of the cards in between, and whoever holds a seat waits for its tokens in seat_next().
++//
++// Every card keeps the recurrent states after each token in one of a few rows, to go back there when a draft was wrong.  The rows
++// belong to all seats and have the same number on all cards.  A stream works in the order of its queue, so a row may be given
++// away as soon as every pass that writes or reads it is in the queues of all cards.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "nc_line.hpp"
++
++namespace strata::nemochonk {
++
++// A seat that writes needs a row for its certain token.  Drafts leave one for every seat that has none, so a certain token never
++// waits for a row.
++struct NcRowPool {
++    std::deque<int> free_rows;
++    std::vector<int> held;                           // rows per seat
++
++    void start(int rows, int seats) {
++        free_rows.clear();
++        for (int r = 0; r < rows; ++r) free_rows.push_back(r);
++        held.assign((size_t)seats, 0);
++    }
++    int without() const { return (int)std::count(held.begin(), held.end(), 0); }
++    bool can_draft() const { return (int)free_rows.size() > without(); }
++    int take(int seat) {
++        if (free_rows.empty()) return -1;
++        const int r = free_rows.front();
++        free_rows.pop_front();
++        ++held[(size_t)seat];
++        return r;
++    }
++    void give(int seat, int row) {
++        if (row < 0) return;
++        free_rows.push_back(row);
++        --held[(size_t)seat];
++    }
++};
++
++// How far the drafts may run ahead of the certain token when `writers` seats share the line: the more there are, the less a draft is
++// worth against somebody else's certain token.
++inline int nc_seat_window(int writers, int most) { return writers <= 1 ? most : std::min(most, std::max(1, 5 - writers)); }
++
++// A card works for a prompt and for tokens at the same time.  A piece of a prompt fills it with large kernels for 20 to 60 ms, and
++// each of a token's 200 small ones would have to wait for one of them.  So the tokens go first: a card gets one piece at a time, and
++// it starts behind the tokens that are there.  A token that comes later does not wait for its end.
++struct NcGate {
++    static constexpr int PIECE = 512;                // the largest piece of a prompt while others write
++    std::recursive_mutex mu;                         // held while a token's work is queued
++    cudaEvent_t ev_piece = nullptr, ev_token = nullptr;   // the end of the newest piece / of the newest token
++};
++
++// A token's work on one card: what is queued on `stream` during its life.  Without a gate it does nothing.
++struct NcTurn {
++    NcGate* gate;
++    cudaStream_t stream;
++    NcTurn(NcGate* g, cudaStream_t s) : gate(g), stream(s) { if (gate) gate->mu.lock(); }
++    ~NcTurn() {
++        if (!gate) return;
++        cudaEventRecord(gate->ev_token, stream);
++        gate->mu.unlock();
++    }
++    NcTurn(const NcTurn&) = delete;
++    NcTurn& operator=(const NcTurn&) = delete;
++};
++
++// Waits for an event without keeping a processor core busy.
++inline void nc_wait_quietly(cudaEvent_t e) {
++    while (cudaEventQuery(e) == cudaErrorNotReady) std::this_thread::sleep_for(std::chrono::microseconds(40));
++}
++
++struct NcSeatPass {
++    int seat = 0, tok = -1, pos = 0;
++    int row = -1;                                    // where the states after it go
++    int restore = -1;                                // the row every card goes back to first, -1 = none
++    bool end = false;                                // no token: the seat comes to rest behind it
++    uint64_t epoch = 0;                              // older than the seat's: a rejected draft
++    std::atomic<int> parts{0};                       // cards whose part has been queued
++    bool open = false;                               // the scheduler still waits for its result
++};
++
++template <class Ctx, class Gdp, class Dsa, class Desc, class Checkpoint>
++struct NcSeats {
++    static constexpr int RING = 64;                  // passes under way, counting rejected ones that still run out
++    static constexpr int POS  = 64;                  // positions a seat remembers (tok_at, no_at, row_at)
++    static constexpr int KEEP = 16;                  // final states a seat keeps on the last card
++    static constexpr int EMB  = 64;                  // the drafter's uploads under way
++
++    enum Phase : int { REST, START, WRITE, END };
++
++    struct Seat {
++        // The conversation.  While it reads, the engine's own members hold these (seat_swap).
++        std::vector<Gdp> gdp;
++        std::vector<Dsa> dsa;
++        Dsa mtp_cache;
++        int mtp_pos = 0;
++        __nv_bfloat16* d_last_h = nullptr;           // last card: final state after the last token
++        NcPrefixKvTracker kv;
++        std::vector<Checkpoint> checkpoints;
++        std::vector<int> tokens;
++        int cur_pos = 0;
++
++        bool taken = false;                          // by a request (NcSeats::mu)
++        uint64_t last_use = 0;
++
++        // buffers
++        std::vector<Desc*> d_rb;                     // per card: what nc_rollback_copy needs
++        std::vector<int> n_rb;
++        __nv_bfloat16* d_h = nullptr;                // last card: final states by position
++        __nv_bfloat16* d_chain = nullptr;            // last card: the drafter's state after its last step
++        cudaEvent_t ev_truth = nullptr, ev_draft = nullptr;
++        std::vector<cudaEvent_t> ev_end;             // per card: everything of this seat is through
++
++        std::atomic<int> phase{REST};
++        std::atomic<uint64_t> epoch{1};              // unfinished passes of older epochs are rejected drafts
++
++        // set by seat_write, then the scheduler's
++        NcSamplingParams sp;
++        uint64_t seed = 0;
++        int left = 0;                                // tokens still to be written
++        int stop_token = -1;
++        int start = 0;                               // position of the first pass
++        int tail = 0;                                // position of the newest token in the line
++        uint64_t front = 0;                          // the pass whose result comes next; its token is certain
++        int due_tok = -1, due_restore = -1, due_row = -1;   // a certain token that has not entered the line yet
++        bool truth = false;                          // the last card works on the front pass
++        bool drafting = false;                       // the drafter works on the token for draft_pos
++        int draft_pos = 0, draft_tok = -1;           // its result, waiting for a place in the line
++        int chain_pos = -1;                          // position whose state d_chain holds, -1 = none
++        int mtp_next = 0;                            // position of the first token the drafter has not stored yet
++        int mtp_off = 0;                             // the drafter's row of position p is p + mtp_off
++        int end_restore = -1;
++        bool end_pushed = false, end_last = false;
++        uint64_t end_no = 0;
++        int tok_at[POS] = {}, row_at[POS] = {};
++        uint64_t no_at[POS] = {};
++        NcTextLookup text;
++        int copy_tok[POS] = {}, copy_len[POS] = {};  // what the text said for a position, whether it was used or not
++        bool copy_used[POS] = {};
++        NcStats stats;
++
++        // tokens on their way to the request
++        std::mutex mu;
++        std::condition_variable cv;
++        std::vector<int> out;
++        bool done = true;                            // no more tokens will come
++        bool rest = true;                            // and the seat may be read again
++        std::string err;
++        std::atomic<bool> stop{false};
++    };
++
++    std::vector<Ctx> ctx;                            // per card: working buffers and streams for single tokens
++    std::deque<NcGate> gate;                         // per card
++    std::atomic<bool> reading{false};                // a request reads its prompt
++    std::deque<Seat> seat;
++    NcRowPool rows;
++    size_t rb_max = 0;
++    NcSeatPass pass[RING];
++    std::vector<std::array<uint8_t*, RING>> h;       // [boundary][slot] pinned: a token on its way to the next card
++    std::vector<std::array<cudaEvent_t, RING>> ev;   // [boundary][slot] it has arrived there
++    std::array<uint16_t*, RING> h_emb{};             // pinned: the token's embedding
++    std::array<uint16_t*, EMB> h_mtp{};              // pinned: the same for the drafter
++    std::array<cudaEvent_t, EMB> ev_mtp{};
++    uint64_t n_mtp = 0;
++    std::vector<void*> pinned;
++
++    std::thread loop, helper[2];
++    std::mutex mu;
++    std::condition_variable cv_work, cv_seat;        // for the threads above / for requests
++    std::atomic<bool> run{false}, quit{false}, failed{false};
++    std::atomic<uint64_t> pushed{0}, through[2] = {};   // passes handed over / passes each helper is through with
++    NcStats stats[3];
++    std::string err;                                 // under mu
++
++    uint64_t seat_tickets = 0, seat_now = 0;         // requests get seats, and then their turn to read, in order of arrival
++    uint64_t read_tickets = 0, read_now = 0;
++    uint64_t uses = 0;
++
++    bool writing() const {
++        for (const auto& s : seat) if (s.phase.load(std::memory_order_acquire) != REST) return true;
++        return false;
++    }
++    NcGate* gate_of(size_t card) { return reading.load(std::memory_order_acquire) ? &gate[card] : nullptr; }
++};
++
++}  // namespace strata::nemochonk
+diff --git a/engine/src/nemochonk/nc_seats.inc b/engine/src/nemochonk/nc_seats.inc
+new file mode 100644
+index 0000000..0e50def
+--- /dev/null
++++ b/engine/src/nemochonk/nc_seats.inc
+@@ -0,0 +1,795 @@
++// nc_seats.inc - Several conversations at the same time: the NcEngine side of nc_seats.hpp (included by nc_engine.cu).
++
++// ---- loading ----
++
++// What the pieces of a prompt need for mixers and experts.  A block uses one after the other, so they share one block of memory:
++// first what lives while the recurrence runs, then the rest, over which the recurrence may write.  Returns its smallest size; `keep`
++// is where the recurrence may begin.
++size_t NcEngine::seats_work_layout(int gi, uint8_t* base, size_t& keep, std::string& err) {
++    auto& g = impl_->gpus[(size_t)gi];
++    GpuCtx::Arena a;
++    a.base = base;
++    g.arena = &a;
++    bool ok = impl_->alloc_work(g, cfg_, opts_, opts_.max_chunk, false, Impl::WORK_GDP, err);
++    keep = (a.at + 255) & ~(size_t)255;
++    ok = ok && impl_->alloc_work(g, cfg_, opts_, opts_.max_chunk, false, Impl::WORK_GDP_IN, err);
++    for (int what : {(int)Impl::WORK_DSA, (int)Impl::WORK_EXPERTS}) {
++        a.at = 0;
++        ok = ok && impl_->alloc_work(g, cfg_, opts_, opts_.max_chunk, false, what, err);
++    }
++    g.arena = nullptr;
++    return ok ? a.top : 0;
++}
++
++// The shared block takes what the experts have left: the more there is, the longer the pieces the recurrence works in.
++bool NcEngine::seats_work_buffers(std::string& err) {
++    const size_t reserve = (size_t)(opts_.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
++    const size_t unit = nc_gdp_wy_workspace_bytes(32, cfg_.gdp_n_v_heads);
++    for (int gi = 0; gi < (int)impl_->gpus.size(); ++gi) {
++        auto& g = impl_->gpus[(size_t)gi];
++        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
++        size_t keep = 0, free_b = 0, tot_b = 0;
++        const size_t least = seats_work_layout(gi, nullptr, keep, err);
++        if (!least) return false;
++        NC_CUDA_CHECK(cudaMemGetInfo(&free_b, &tot_b));
++        const size_t all = keep + (size_t)((opts_.max_chunk + 31) / 32) * unit;
++        const size_t size = std::max(least, std::min(all, free_b > reserve ? free_b - reserve : 0));
++        auto* base = g.dev_alloc<uint8_t>(size, err);
++        if (!base || !seats_work_layout(gi, base, keep, err)) return false;
++        if (cfg_.num_gdp_layers > 0 && cfg_.gdp_qk_head_dim == 128 && cfg_.gdp_v_head_dim == 64 && cfg_.gdp_num_householder == 3) {
++            g.d_gdp_wy = base + keep;
++            g.gdp_wy_bytes = size - keep;
++            Impl::warm_gdp_wy(g);
++        }
++        NC_CUDA_CHECK(cudaMemGetInfo(&free_b, &tot_b));
++        std::fprintf(stderr, "[nc]   GPU %d: %.0f MiB for mixers and experts, recurrence in pieces of %d tokens, %.0f MiB left\n",
++                     g.dev_id, (double)size / 1048576.0, (int)std::min<size_t>((size_t)opts_.max_chunk, (size - keep) / unit * 32), (double)free_b / 1048576.0);
++    }
++    return true;
++}
++
++// The other seats' contexts and states, and all the writers need.  Called before the experts take the rest of the memory.  The first
++// seat has what load() allocated; the engine's own members hold it until seats_start().
++bool NcEngine::seats_alloc(std::string& err) {
++    auto& im = *impl_;
++    const int n = (int)im.gpus.size(), N = opts_.parallel, H = cfg_.dim, R = cfg_.num_residuals, V = cfg_.vocab_size, last = n - 1;
++    im.seats = std::make_unique<Impl::Seats>();
++    auto& S = *im.seats;
++    S.rows.start(im.hist_rows, N);
++    S.ctx.resize((size_t)n);
++    S.gate.resize((size_t)n);
++    for (int k = 0; k < N; ++k) {
++        auto& s = S.seat.emplace_back();
++        s.gdp.resize(im.gdp_states.size());
++        s.dsa.resize(im.dsa_caches.size());
++        s.d_rb.assign((size_t)n, nullptr);
++        s.n_rb.assign((size_t)n, 0);
++        s.ev_end.assign((size_t)n, nullptr);
++    }
++    const size_t q = (size_t)cfg_.gdp_q_dim() * 3, kk = (size_t)cfg_.gdp_k_dim() * 3, v = (size_t)cfg_.gdp_v_dim() * 3;
++    const size_t m = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim;
++    S.rb_max = std::max({q * 2, kk * 2, v * 2, m * 4});
++    for (int gi = 0; gi < n; ++gi) {
++        auto& g = im.gpus[(size_t)gi];
++        auto& c = S.ctx[(size_t)gi];
++        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
++        const bool ok = im.in_one_block(g, [&]() -> bool {
++            for (int k = 0; k < N; ++k) {
++                auto& s = S.seat[(size_t)k];
++                int gdp_here = 0;
++                for (const auto& bw : im.blocks) {
++                    if (bw.gpu_slot != gi) continue;
++                    gdp_here += bw.spec.mixer == MixerKind::GDP;
++                    if (k == 0) continue;
++                    if (bw.spec.mixer == MixerKind::GDP) {
++                        auto& gs = s.gdp[(size_t)bw.spec.gdp_idx];
++                        gs = im.gdp_states[(size_t)bw.spec.gdp_idx];        // the rows to go back to are the same ones
++                        if (!(gs.q_conv = g.dev_alloc<__nv_bfloat16>(q, err)) || !(gs.k_conv = g.dev_alloc<__nv_bfloat16>(kk, err)) ||
++                            !(gs.v_conv = g.dev_alloc<__nv_bfloat16>(v, err)) || !(gs.ssm = g.dev_alloc<float>(m, err))) return false;
++                    } else if (!im.alloc_dsa_cache(g, s.dsa[(size_t)bw.spec.dsa_idx], cfg_, opts_, err)) return false;
++                }
++                s.n_rb[(size_t)gi] = 4 * gdp_here;
++                if (gdp_here && !(s.d_rb[(size_t)gi] = g.dev_alloc<NcRollbackDesc>((size_t)(4 * gdp_here), err))) return false;
++                if (gi != last) continue;
++                if (k > 0 && (!im.alloc_dsa_cache(g, s.mtp_cache, cfg_, opts_, err) || !(s.d_last_h = g.dev_alloc<__nv_bfloat16>((size_t)H, err)))) return false;
++                if (!(s.d_h = g.dev_alloc<__nv_bfloat16>((size_t)Impl::Seats::KEEP * H, err)) || !(s.d_chain = g.dev_alloc<__nv_bfloat16>((size_t)H, err))) return false;
++            }
++            return true;
++        }, err);
++        if (!ok) return false;
++        for (int k = 0; k < N; ++k) {
++            auto& s = S.seat[(size_t)k];
++            const auto& gdp = k == 0 ? im.gdp_states : s.gdp;
++            std::vector<NcRollbackDesc> d;
++            for (const auto& bw : im.blocks) {
++                if (bw.gpu_slot != gi || bw.spec.mixer != MixerKind::GDP) continue;
++                const auto& gs = gdp[(size_t)bw.spec.gdp_idx];
++                d.push_back({gs.q_conv, gs.q_conv_hist, (unsigned long long)(q * 2)});
++                d.push_back({gs.k_conv, gs.k_conv_hist, (unsigned long long)(kk * 2)});
++                d.push_back({gs.v_conv, gs.v_conv_hist, (unsigned long long)(v * 2)});
++                d.push_back({gs.ssm, gs.ssm_hist, (unsigned long long)(m * 4)});
++            }
++            if (!d.empty()) NC_CUDA_CHECK(cudaMemcpy(s.d_rb[(size_t)gi], d.data(), d.size() * sizeof(NcRollbackDesc), cudaMemcpyHostToDevice));
++            NC_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_end[(size_t)gi], cudaEventDisableTiming));
++            if (gi != last) continue;
++            NC_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_truth, cudaEventDisableTiming));
++            NC_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev_draft, cudaEventDisableTiming));
++        }
++
++        // Working buffers and streams for single tokens.  No cuBLAS handle and no scratch for unpacking: one token needs neither.
++        c.dev_id = g.dev_id;
++        c.sm_version = g.sm_version;
++        c.has_bf16_tc = g.has_bf16_tc;
++        c.dev_name = g.dev_name;
++        c.keep_hist = true;
++        NC_CUDA_CHECK(nc_first_stream(&c.stream));
++        NC_CUDA_CHECK(nc_first_stream(&c.side_stream));
++        NC_CUDA_CHECK(cudaEventCreateWithFlags(&c.ev_fork, cudaEventDisableTiming));
++        NC_CUDA_CHECK(cudaEventCreateWithFlags(&c.ev_join, cudaEventDisableTiming));
++        NC_CUDA_CHECK(cudaEventCreateWithFlags(&S.gate[(size_t)gi].ev_piece, cudaEventDisableTiming));
++        NC_CUDA_CHECK(cudaEventCreateWithFlags(&S.gate[(size_t)gi].ev_token, cudaEventDisableTiming));
++        if (!im.in_one_block(c, [&]() -> bool {
++                if (!im.alloc_work(c, cfg_, opts_, 1, false, Impl::WORK_ALL & ~Impl::WORK_HOST, err)) return false;
++                return gi != last || ((c.d_logits = c.dev_alloc<float>((size_t)im.logit_rows * V, err)) && (c.d_argmax_id = c.dev_alloc<int32_t>(64, err)) &&
++                                      (c.d_argmax_val = c.dev_alloc<float>(64, err)) && (c.d_mtp_concat = c.dev_alloc<__nv_bfloat16>((size_t)2 * H, err)) &&
++                                      (c.d_mtp_x = c.dev_alloc<__nv_bfloat16>((size_t)H, err)) && (c.d_mtp_res = c.dev_alloc<__nv_bfloat16>((size_t)H, err)));
++            }, err)) return false;
++        if (gi == last) {
++            c.d_readout_logit = g.d_readout_logit;
++            c.d_final_norm_w = g.d_final_norm_w;
++            c.output_w = g.output_w;
++        }
++    }
++    // the way from card to card
++    auto pin = [&](size_t bytes) -> uint8_t* {
++        void* p = nullptr;
++        if (cudaMallocHost(&p, bytes) != cudaSuccess) { err = "--parallel: no pinned memory"; return nullptr; }
++        S.pinned.push_back(p);
++        return static_cast<uint8_t*>(p);
++    };
++    S.h.assign((size_t)last, {});
++    S.ev.assign((size_t)last, {});
++    const size_t step = (nc_handoff_bytes(R, H) + 4095) & ~(size_t)4095, row = ((size_t)H * 2 + 255) & ~(size_t)255;
++    for (int b = 0; b < last; ++b) {
++        NC_CUDA_CHECK(cudaSetDevice(im.gpus[(size_t)b].dev_id));
++        uint8_t* p = pin(step * Impl::Seats::RING);
++        if (!p) return false;
++        for (int i = 0; i < Impl::Seats::RING; ++i) {
++            S.h[(size_t)b][(size_t)i] = p + (size_t)i * step;
++            NC_CUDA_CHECK(cudaEventCreateWithFlags(&S.ev[(size_t)b][(size_t)i], cudaEventDisableTiming));
++        }
++    }
++    NC_CUDA_CHECK(cudaSetDevice(im.gpus[(size_t)last].dev_id));
++    uint8_t* pe = pin(row * Impl::Seats::RING);
++    uint8_t* pm = pin(row * Impl::Seats::EMB);
++    if (!pe || !pm) return false;
++    for (int i = 0; i < Impl::Seats::RING; ++i) S.h_emb[(size_t)i] = reinterpret_cast<uint16_t*>(pe + (size_t)i * row);
++    for (int i = 0; i < Impl::Seats::EMB; ++i) {
++        S.h_mtp[(size_t)i] = reinterpret_cast<uint16_t*>(pm + (size_t)i * row);
++        NC_CUDA_CHECK(cudaEventCreateWithFlags(&S.ev_mtp[(size_t)i], cudaEventDisableTiming));
++    }
++    return true;
++}
++
++bool NcEngine::seats_start(std::string& err) {
++    if (placement_.card_dispatch_layers < cfg_.num_moe_layers + 1 || !impl_->mtp.moe.d_slot_of) {
++        err = "--parallel needs all experts on their GPUs (and MXFP4 experts)";
++        return false;
++    }
++    if (!head4_alloc(err)) return false;
++    for (auto& g : impl_->gpus) { NC_CUDA_CHECK(cudaSetDevice(g.dev_id)); NC_CUDA_CHECK(cudaStreamSynchronize(g.stream)); }
++    seat_swap(0);
++    auto& S = *impl_->seats;
++    S.loop = std::thread([this] { seats_loop(); });
++    for (int i = 0; i < 2; ++i) S.helper[i] = std::thread([this, i] { seats_helper(i); });
++    std::fprintf(stderr, "[nc]   %d conversations at the same time, %d tokens each, up to %d drafts, %d rows to go back to\n",
++                 opts_.parallel, opts_.max_ctx, opts_.draft_line, impl_->hist_rows);
++    return true;
++}
++
++void NcEngine::seats_free() {
++    if (!impl_->seats) return;
++    auto& S = *impl_->seats;
++    { std::lock_guard<std::mutex> lk(S.mu); S.quit = true; S.run = false; }
++    S.cv_work.notify_all();
++    for (std::thread* t : {&S.loop, &S.helper[0], &S.helper[1]}) if (t->joinable()) t->join();
++    for (auto& c : S.ctx) if (c.stream) { cudaSetDevice(c.dev_id); cudaStreamSynchronize(c.stream); if (c.side_stream) cudaStreamSynchronize(c.side_stream); }
++    for (void* p : S.pinned) cudaFreeHost(p);
++    auto drop = [](cudaEvent_t& e) { if (e) { cudaEventDestroy(e); e = nullptr; } };
++    for (auto& a : S.ev) for (auto& e : a) drop(e);
++    for (auto& e : S.ev_mtp) drop(e);
++    for (auto& g : S.gate) { drop(g.ev_piece); drop(g.ev_token); }
++    for (auto& s : S.seat) { drop(s.ev_truth); drop(s.ev_draft); for (auto& e : s.ev_end) drop(e); }
++    for (auto& c : S.ctx) c.free_all();
++    impl_->seats.reset();
++    impl_->d_head4 = nullptr;
++}
++
++// ---- requests ----
++
++// Puts a seat's conversation in the place of the engine's own, or back.
++void NcEngine::seat_swap(int k) {
++    auto& s = impl_->seats->seat[(size_t)k];
++    auto& m = impl_->mtp;
++    std::swap(impl_->gdp_states, s.gdp);
++    std::swap(impl_->dsa_caches, s.dsa);
++    std::swap(m.cache.k_cache, s.mtp_cache.k_cache);
++    std::swap(m.cache.v_cache, s.mtp_cache.v_cache);
++    std::swap(m.cache.idx_k_cache, s.mtp_cache.idx_k_cache);
++    std::swap(m.cache.kv_type, s.mtp_cache.kv_type);
++    std::swap(m.pos, s.mtp_pos);
++    std::swap(impl_->gpus.back().d_saved_last_h, s.d_last_h);
++    std::swap(cur_pos_, s.cur_pos);
++    std::swap(active_tokens_, s.tokens);
++    std::swap(impl_->prefix_kv, s.kv);
++    std::swap(impl_->checkpoints, s.checkpoints);
++}
++
++// The seat whose conversation the prompt goes on with.  A beginning that many prompts have in common does not count: otherwise they
++// would all take the same seat and leave nothing of each other.
++int NcEngine::seat_take(const std::vector<int>& prompt) {
++    auto& S = *impl_->seats;
++    std::unique_lock<std::mutex> lk(S.mu);
++    const uint64_t my = S.seat_tickets++;
++    auto any = [&] { for (const auto& s : S.seat) if (!s.taken) return true; return false; };
++    S.cv_seat.wait(lk, [&] { return S.seat_now == my && any(); });
++    int best = -1, best_len = -1;
++    for (int k = 0; k < (int)S.seat.size(); ++k) {
++        const auto& s = S.seat[(size_t)k];
++        if (s.taken) continue;
++        const int most = (int)prompt.size() - 1;
++        int len = 0;
++        if (s.cur_pos > 0 && s.cur_pos <= most && std::equal(s.tokens.begin(), s.tokens.end(), prompt.begin())) len = s.cur_pos;
++        const int c = s.kv.find_best_checkpoint_idx(prompt.data(), most, true, s.checkpoints);
++        if (c >= 0) len = std::max(len, s.checkpoints[(size_t)c].pos);
++        if (len < most / 4) len = 0;
++        if (len > best_len || (len == best_len && s.last_use < S.seat[(size_t)best].last_use)) { best = k; best_len = len; }
++    }
++    S.seat[(size_t)best].taken = true;
++    ++S.seat_now;
++    lk.unlock();
++    S.cv_seat.notify_all();
++    return best;
++}
++
++void NcEngine::seat_release(int k) {
++    auto& S = *impl_->seats;
++    { std::lock_guard<std::mutex> lk(S.mu); S.seat[(size_t)k].taken = false; S.seat[(size_t)k].last_use = ++S.uses; }
++    S.cv_seat.notify_all();
++}
++
++void NcEngine::seat_read_begin(int k) {
++    auto& S = *impl_->seats;
++    {
++        std::unique_lock<std::mutex> lk(S.mu);
++        const uint64_t my = S.read_tickets++;
++        S.cv_seat.wait(lk, [&] { return S.read_now == my; });
++    }
++    S.reading.store(true, std::memory_order_release);
++    seat_swap(k);
++}
++
++void NcEngine::seat_read_end(int k) {
++    auto& S = *impl_->seats;
++    for (auto& g : impl_->gpus) { cudaSetDevice(g.dev_id); cudaStreamSynchronize(g.stream); }   // the seat's writing goes on in another stream
++    S.reading.store(false, std::memory_order_release);
++    seat_swap(k);
++    { std::lock_guard<std::mutex> lk(S.mu); ++S.read_now; }
++    S.cv_seat.notify_all();
++}
++
++bool NcEngine::seat_write(int k, int first_token, const NcSamplingParams& sp, uint64_t seed, int max_new, int stop_token, std::string& err) {
++    auto& S = *impl_->seats;
++    auto& s = S.seat[(size_t)k];
++    err = seats_error();
++    if (!err.empty()) return false;
++    if (s.cur_pos <= 0 || s.cur_pos >= opts_.max_ctx || max_new <= 0) { err = "seat_write: nothing to write"; return false; }
++    s.sp = sp;
++    s.seed = seed;
++    s.left = max_new;
++    s.stop_token = stop_token;
++    s.start = s.cur_pos;
++    s.tail = s.cur_pos - 1;
++    s.due_tok = first_token;
++    s.due_restore = s.due_row = -1;
++    s.truth = s.drafting = false;
++    s.draft_tok = -1;
++    s.chain_pos = -1;
++    s.mtp_next = s.cur_pos;
++    s.mtp_off = s.mtp_pos - s.cur_pos;
++    s.end_pushed = s.end_last = false;
++    s.text.start(s.tokens);
++    s.stats.reset();
++    {
++        std::lock_guard<std::mutex> lk(s.mu);
++        s.out.clear();
++        s.err.clear();
++        s.done = s.rest = false;
++        s.stop = false;
++    }
++    { std::lock_guard<std::mutex> lk(S.mu); s.phase.store(Impl::Seats::START, std::memory_order_release); }
++    S.cv_work.notify_all();
++    return true;
++}
++
++bool NcEngine::seat_next(int k, std::vector<int>& tokens, std::string& err) {
++    auto& s = impl_->seats->seat[(size_t)k];
++    std::unique_lock<std::mutex> lk(s.mu);
++    s.cv.wait(lk, [&] { return !s.out.empty() || s.done; });
++    tokens.clear();
++    tokens.swap(s.out);
++    if (!tokens.empty()) return true;
++    err = s.err;
++    return false;
++}
++
++void NcEngine::seat_stop(int k) {
++    auto& s = impl_->seats->seat[(size_t)k];
++    s.stop = true;
++    std::unique_lock<std::mutex> lk(s.mu);
++    s.cv.wait(lk, [&] { return s.rest; });
++}
++
++// A checkpoint of a seat at rest.  Others may read meanwhile.
++bool NcEngine::seat_save(int k) {
++    auto& s = impl_->seats->seat[(size_t)k];
++    return seats_error().empty() && s.cur_pos >= 16 && impl_->snapshot(cfg_, s.cur_pos, s.tokens, s.kv, s.mtp_pos, s.gdp, s.d_last_h, s.checkpoints, true);
++}
++
++NcStats NcEngine::seat_stats(int k) const { return impl_->seats->seat[(size_t)k].stats; }
++int NcEngine::seat_pos(int k) const { return impl_->seats->seat[(size_t)k].cur_pos; }
++bool NcEngine::seat_busy(int k) const {
++    if (!impl_->seats) return false;
++    std::lock_guard<std::mutex> lk(impl_->seats->mu);
++    return impl_->seats->seat[(size_t)k].taken;
++}
++
++std::string NcEngine::seats_error() const {
++    auto& S = *impl_->seats;
++    if (!S.failed.load()) return {};
++    std::lock_guard<std::mutex> lk(S.mu);
++    return S.err.empty() ? "a card failed" : S.err;
++}
++
++// ---- the line ----
++
++// One card's share of a pass, queued without waiting for anything.
++bool NcEngine::seat_part(int gi, int slot, NcStats& stats, std::string& err) {
++    auto& S = *impl_->seats;
++    const auto& p = S.pass[slot];
++    auto& s = S.seat[(size_t)p.seat];
++    auto& c = S.ctx[(size_t)gi];
++    const int H = cfg_.dim, R = cfg_.num_residuals, last = (int)S.ctx.size() - 1;
++    NC_CUDA_CHECK(cudaSetDevice(c.dev_id));
++    const NcTurn turn(S.gate_of((size_t)gi), c.stream);
++    if (p.restore >= 0 && s.n_rb[(size_t)gi] > 0) nc_rollback_copy(s.d_rb[(size_t)gi], s.n_rb[(size_t)gi], p.restore, S.rb_max, c.stream);
++    if (p.end) {
++        if (gi < last) NC_CUDA_CHECK(cudaEventRecord(s.ev_end[(size_t)gi], c.stream));
++        return true;
++    }
++    if (gi == 0) {
++        impl_->stage_token_embeddings(&p.tok, 1, H, cfg_.vocab_size, S.h_emb[(size_t)slot]);
++        nc_embed_to_wide_streams(reinterpret_cast<const __nv_bfloat16*>(S.h_emb[(size_t)slot]), c.d_streams, 1, H, R, c.stream);
++    } else {
++        NC_CUDA_CHECK(cudaStreamWaitEvent(c.stream, S.ev[(size_t)gi - 1][(size_t)slot], 0));
++        nc_handoff_unpack(S.h[(size_t)gi - 1][(size_t)slot], c.d_streams, R, H, c.stream);
++    }
++    if (!run_stage_on(c, s.gdp, s.dsa, gi, p.pos, 1, false, false, p.row, stats, err)) return false;
++    if (gi < last) {
++        nc_handoff_pack(c.d_streams, S.h[(size_t)gi][(size_t)slot], R, H, c.stream);
++        NC_CUDA_CHECK(cudaEventRecord(S.ev[(size_t)gi][(size_t)slot], c.stream));
++    }
++    NC_CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
++// Queues the cards between the first and the last, pass by pass, and drops what has been rejected meanwhile.  Each of the two helpers
++// has half of these cards; the second follows the first.  A pass is queued on all cards at once, but while a prompt is read only
++// where it has arrived: the next piece of the prompt waits for what is queued (NcGate).
++void NcEngine::seats_helper(int which) {
++    auto& S = *impl_->seats;
++    const int last = (int)S.ctx.size() - 1, half = 1 + last / 2;
++    const int g0 = which == 0 ? 1 : half, g1 = which == 0 ? half : last;
++    const std::atomic<uint64_t>& ahead = which == 0 ? S.pushed : S.through[0];
++    std::vector<uint64_t> at((size_t)last, 0);       // per card: the next pass
++    for (;;) {
++        {
++            std::unique_lock<std::mutex> lk(S.mu);
++            S.cv_work.wait(lk, [&] { return S.run.load() || S.quit.load(); });
++            if (S.quit) return;
++        }
++        for (int idle = 0;;) {
++            bool moved = false;
++            for (int gi = g0; gi < g1; ++gi) {
++                const uint64_t no = at[(size_t)gi];
++                if (no == (gi == g0 ? ahead.load(std::memory_order_acquire) : at[(size_t)gi - 1])) continue;
++                const int slot = (int)(no % Impl::Seats::RING);
++                auto& p = S.pass[slot];
++                if (!S.failed.load() && p.epoch == S.seat[(size_t)p.seat].epoch.load(std::memory_order_acquire)) {
++                    if (S.gate_of((size_t)gi) && !p.end && cudaEventQuery(S.ev[(size_t)gi - 1][(size_t)slot]) == cudaErrorNotReady) continue;
++                    std::string e;
++                    if (seat_part(gi, slot, S.stats[1 + which], e)) p.parts.store(gi + 1, std::memory_order_release);
++                    else {
++                        { std::lock_guard<std::mutex> lk(S.mu); if (S.err.empty()) S.err = e; }
++                        S.failed = true;
++                    }
++                }
++                at[(size_t)gi] = no + 1;
++                if (gi == g1 - 1) S.through[which].store(no + 1, std::memory_order_release);
++                moved = true;
++            }
++            if (moved) { idle = 0; continue; }
++            if (at[(size_t)g1 - 1] == ahead.load(std::memory_order_acquire) && (S.quit.load() || !S.run.load(std::memory_order_acquire))) break;
++            if (++idle > 20000) std::this_thread::sleep_for(std::chrono::microseconds(30)); else NcLine::pause();
++        }
++    }
++}
++
++// The next slot of the ring: the pass that had it has left all cards and nobody waits for its result.
++bool NcEngine::seats_slot_free() {
++    auto& S = *impl_->seats;
++    const uint64_t no = S.pushed.load(std::memory_order_relaxed);
++    const size_t slot = no % Impl::Seats::RING;
++    if (S.pass[slot].open || S.through[1].load(std::memory_order_acquire) + Impl::Seats::RING <= no) return false;
++    for (auto& e : S.ev) if (cudaEventQuery(e[slot]) == cudaErrorNotReady) return false;
++    return true;
++}
++
++// A token of a seat enters the line behind its newest one, or the seat's end does.  Needs a free slot.
++bool NcEngine::seat_push(int k, int tok, int restore, int row, bool end, bool copied, std::string& err) {
++    auto& S = *impl_->seats;
++    auto& s = S.seat[(size_t)k];
++    const uint64_t no = S.pushed.load(std::memory_order_relaxed);
++    const int slot = (int)(no % Impl::Seats::RING);
++    auto& p = S.pass[slot];
++    p.seat = k;
++    p.tok = tok;
++    p.row = row;
++    p.restore = restore;
++    p.end = end;
++    p.epoch = s.epoch.load(std::memory_order_relaxed);
++    p.open = true;
++    if (!end) {
++        const int pos = ++s.tail, at = pos % Impl::Seats::POS;
++        p.pos = pos;
++        s.copy_tok[at] = s.text.guess(NcTextLookup::N);
++        s.copy_len[at] = s.text.len;
++        s.copy_used[at] = copied;
++        s.text.push(tok);
++        s.tok_at[at] = tok;
++        s.row_at[at] = row;
++        s.no_at[at] = no;
++        s.kv.on_trunk_write(pos, &tok, 1, s.checkpoints);
++    }
++    if (!seat_part(0, slot, S.stats[0], err)) return false;
++    p.parts.store(1, std::memory_order_release);
++    S.pushed.store(no + 1, std::memory_order_release);
++    return true;
++}
++
++// The last card's share of a seat's front pass, and what the sampler needs from it.
++bool NcEngine::seat_last(int k, std::string& err) {
++    auto& S = *impl_->seats;
++    auto& s = S.seat[(size_t)k];
++    auto& c = S.ctx.back();
++    const int slot = (int)(s.front % Impl::Seats::RING), H = cfg_.dim, V = cfg_.vocab_size, r = 2 * k;
++    const auto& p = S.pass[slot];
++    NC_CUDA_CHECK(cudaSetDevice(c.dev_id));
++    const NcTurn turn(S.gate_of(S.ctx.size() - 1), c.stream);
++    if (!seat_part((int)S.ctx.size() - 1, slot, S.stats[0], err)) return false;
++    S.rows.give(k, p.restore);                       // now every card has it in its queue
++    uint8_t* q8 = nc_qtype_is_kquant(c.output_w.qtype) ? c.d_act_q8 : nullptr;
++    __nv_bfloat16* h = s.d_h + (size_t)(p.pos % Impl::Seats::KEEP) * H;
++    nc_wide_read_rmsnorm(c.d_streams, c.d_readout_logit, c.d_final_norm_w, h, 1, H, cfg_.num_residuals, cfg_.norm_eps, c.stream, cfg_.is_gguf, q8);
++    if (impl_->d_head4 && q8) {
++        if (!impl_->row_two_looks(c, r, h, q8, s.sp, err)) return false;
++    } else {
++        nc_linear_f32(c.cublas, h, c.output_w, c.d_logits + (size_t)r * V, 1, c.d_fp8_deq, c.stream, q8, c.d_act_q8, c.fp8_deq_elems);
++        if (!impl_->row_queue(c, r, V, s.sp, err)) return false;
++    }
++    NC_CUDA_CHECK(cudaEventRecord(s.ev_truth, c.stream));
++    s.truth = true;
++    return true;
++}
++
++// The result of a seat's front pass: the next token.  It confirms the draft behind it, or the line of this seat starts again there.
++bool NcEngine::seat_result(int k, std::string& err) {
++    auto& S = *impl_->seats;
++    auto& s = S.seat[(size_t)k];
++    auto& f = S.pass[s.front % Impl::Seats::RING];
++    const int v = f.pos;                             // certain up to here
++    s.truth = false;
++    NcSamplingDist d;
++    if (!impl_->row_collect(S.ctx.back(), 2 * k, cfg_.vocab_size, s.sp, d, err)) return false;
++    const int t = nc_pick_with_noise(d, s.seed, v + 1);
++    f.open = false;
++    s.tokens.push_back(f.tok);
++    s.text.confirm();
++    s.cur_pos = v + 1;
++    ++s.stats.mtp_steps;
++    s.stats.total_expert_lookups += (uint64_t)cfg_.num_moe_layers * cfg_.num_experts_per_tok;
++    s.stats.vram_expert_hits += (uint64_t)cfg_.num_moe_layers * cfg_.num_experts_per_tok;
++    const bool drafted = s.tail > v;                 // a draft for the next position is under way
++    const int at = (v + 1) % Impl::Seats::POS, said = drafted ? s.copy_tok[at] : s.text.guess(NcTextLookup::N);
++    if (said >= 0) s.text.by_len[NcTextLookup::bin(drafted ? s.copy_len[at] : s.text.len)].add(said == t);
++    const bool ok = drafted && s.tok_at[at] == t;
++    if (drafted) {
++        if (!s.copy_used[at]) s.text.drafter.add(ok);
++        ++s.stats.mtp_drafted;
++        s.stats.mtp_accepted += ok;
++    }
++    const bool stopped = s.stop.load(), end = stopped || t == s.stop_token || --s.left <= 0;
++    if (!stopped) {
++        { std::lock_guard<std::mutex> lk(s.mu); s.out.push_back(t); s.done = end; }
++        s.cv.notify_all();
++    }
++    const int row = s.row_at[v % Impl::Seats::POS];
++    if (ok && !end) {
++        S.rows.give(k, row);
++        s.front = s.no_at[at];
++        return true;
++    }
++    // Nothing behind v counts any more.
++    s.epoch.fetch_add(1, std::memory_order_release);
++    for (int q = v + 1; q <= s.tail; ++q) {
++        S.pass[s.no_at[q % Impl::Seats::POS] % Impl::Seats::RING].open = false;
++        S.rows.give(k, s.row_at[q % Impl::Seats::POS]);
++    }
++    s.tail = v;
++    s.text.drop();
++    s.mtp_next = std::min(s.mtp_next, v + 1);
++    if (s.chain_pos > v) s.chain_pos = -1;
++    s.drafting = false;                              // its result would be for a token that never came
++    s.draft_tok = -1;
++    if (!drafted) S.rows.give(k, row);
++    if (end) {
++        s.end_restore = drafted ? row : -1;
++        s.phase.store(Impl::Seats::END, std::memory_order_release);
++        return true;
++    }
++    s.due_tok = t;
++    s.due_restore = drafted ? row : -1;
++    s.due_row = S.rows.take(k);
++    return true;
++}
++
++// The end of a seat's writing: all cards go back to the state after its last token, then it can be read again.
++bool NcEngine::seat_finish(int k, bool& moved, std::string& err) {
++    auto& S = *impl_->seats;
++    auto& s = S.seat[(size_t)k];
++    auto& c = S.ctx.back();
++    const int last = (int)S.ctx.size() - 1, v = s.cur_pos - 1, H = cfg_.dim;
++    if (!s.end_pushed) {
++        if (!seats_slot_free()) return true;
++        s.end_no = S.pushed.load(std::memory_order_relaxed);
++        if (!seat_push(k, -1, s.end_restore, -1, true, false, err)) return false;
++        s.end_pushed = moved = true;
++    }
++    auto& p = S.pass[s.end_no % Impl::Seats::RING];
++    if (!s.end_last) {
++        if (p.parts.load(std::memory_order_acquire) < last) return true;
++        if (!seat_part(last, (int)(s.end_no % Impl::Seats::RING), S.stats[0], err)) return false;
++        S.rows.give(k, p.restore);
++        for (; s.mtp_next <= v; ++s.mtp_next) if (!seat_mtp(k, s.mtp_next, seat_state_before(k, s.mtp_next, v), nullptr, false, err)) return false;
++        s.mtp_pos = s.cur_pos + s.mtp_off;
++        NC_CUDA_CHECK(cudaMemcpyAsync(s.d_last_h, s.d_h + (size_t)(v % Impl::Seats::KEEP) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, c.stream));
++        NC_CUDA_CHECK(cudaEventRecord(s.ev_end[(size_t)last], c.stream));
++        p.open = false;
++        s.end_last = moved = true;
++    }
++    for (auto& e : s.ev_end) if (cudaEventQuery(e) == cudaErrorNotReady) return true;
++    moved = true;
++    s.phase.store(Impl::Seats::REST, std::memory_order_release);
++    { std::lock_guard<std::mutex> lk(s.mu); s.done = s.rest = true; }
++    s.cv.notify_all();
++    return true;
++}
++
++// The final state in front of position pos: the model's own up to position `known`, else the drafter's.
++const void* NcEngine::seat_state_before(int k, int pos, int known) {
++    auto& s = impl_->seats->seat[(size_t)k];
++    const int p = pos - 1;
++    if (p < s.start) return s.d_last_h;
++    if (p <= known) return s.d_h + (size_t)(p % Impl::Seats::KEEP) * cfg_.dim;
++    return s.chain_pos == p ? s.d_chain : nullptr;
++}
++
++// The drafter takes the token of position q, with the final state h in front of it.  Without `out` only its entry is kept.
++bool NcEngine::seat_mtp(int k, int q, const void* h, void* out, bool guess, std::string& err) {
++    auto& S = *impl_->seats;
++    auto& s = S.seat[(size_t)k];
++    auto& c = S.ctx.back();
++    const size_t i = S.n_mtp++ % Impl::Seats::EMB;
++    NC_CUDA_CHECK(cudaSetDevice(c.dev_id));
++    while (cudaEventQuery(S.ev_mtp[i]) == cudaErrorNotReady) NcLine::pause();
++    const NcTurn turn(S.gate_of(S.ctx.size() - 1), c.stream);
++    Impl::MtpSeat ms{&s.mtp_cache, &s.mtp_pos, &s.kv, &s.checkpoints, S.h_mtp[i]};
++    s.mtp_pos = q + s.mtp_off;
++    impl_->run_mtp_batch(c, cfg_, &s.tok_at[q % Impl::Seats::POS], static_cast<const __nv_bfloat16*>(h), 1, static_cast<__nv_bfloat16*>(out), false, 0, S.stats[0], guess, &ms);
++    NC_CUDA_CHECK(cudaEventRecord(S.ev_mtp[i], c.stream));
++    NC_CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
++// One step of the drafter behind the newest token of a seat it has not seen.
++bool NcEngine::seat_draft(int k, std::string& err) {
++    auto& S = *impl_->seats;
++    auto& s = S.seat[(size_t)k];
++    auto& c = S.ctx.back();
++    const int at_front = S.pass[s.front % Impl::Seats::RING].pos, known = s.truth ? at_front : at_front - 1, V = cfg_.vocab_size, r = 2 * k + 1;
++    NC_CUDA_CHECK(cudaSetDevice(c.dev_id));
++    const NcTurn turn(S.gate_of(S.ctx.size() - 1), c.stream);
++    for (; s.mtp_next <= s.tail; ++s.mtp_next) {
++        const int q = s.mtp_next;
++        const void* h = seat_state_before(k, q, known);
++        if (!h) return true;
++        if (q < at_front) {                          // behind the truth: only its entry is needed
++            if (!seat_mtp(k, q, h, nullptr, false, err)) return false;
++            continue;
++        }
++        if (!seat_mtp(k, q, h, s.d_chain, q > at_front, err)) return false;
++        s.chain_pos = q;
++        if (q < s.tail) continue;                    // what follows it is in the line already
++        const auto& ow = c.output_w;
++        float* logits = c.d_logits + (size_t)r * V;
++        if (impl_->d_head4) {                        // a guess needs no more than the first look
++            nc_quant_bf16_to_act_img(s.d_chain, c.d_act_q8, 1, ow.K, c.stream);
++            nc_head4_logits(impl_->d_head4, c.d_act_q8, logits, ow.N, ow.K, c.stream);
++        } else nc_linear_f32(c.cublas, s.d_chain, ow, logits, 1, c.d_fp8_deq, c.stream, nullptr, c.d_act_q8, c.fp8_deq_elems);
++        if (!impl_->row_queue(c, r, V, s.sp, err)) return false;
++        NC_CUDA_CHECK(cudaEventRecord(s.ev_draft, c.stream));
++        NC_CUDA_CHECK(cudaGetLastError());
++        s.draft_pos = q + 1;
++        s.drafting = true;
++        ++s.mtp_next;
++        return true;
++    }
++    return true;
++}
++
++// ---- the scheduler ----
++
++// Whatever can go on for one seat, except new drafts.
++bool NcEngine::seat_poll(int k, bool& moved, std::string& err) {
++    auto& S = *impl_->seats;
++    auto& s = S.seat[(size_t)k];
++    const int last = (int)S.ctx.size() - 1;
++    const int phase = s.phase.load(std::memory_order_acquire);
++    if (phase == Impl::Seats::REST) return true;
++    if (phase == Impl::Seats::START) {
++        s.due_row = S.rows.take(k);
++        s.phase.store(Impl::Seats::WRITE, std::memory_order_release);
++        moved = true;
++    }
++    if (s.truth && cudaEventQuery(s.ev_truth) == cudaSuccess) {
++        if (!seat_result(k, err)) return false;
++        moved = true;
++    }
++    if (s.phase.load(std::memory_order_relaxed) == Impl::Seats::END) return seat_finish(k, moved, err);
++    if (s.drafting && cudaEventQuery(s.ev_draft) == cudaSuccess) {
++        s.drafting = false;
++        moved = true;
++        if (s.draft_pos == s.tail + 1) {
++            NcSamplingDist d;
++            if (!impl_->row_collect(S.ctx.back(), 2 * k + 1, cfg_.vocab_size, s.sp, d, err)) return false;
++            s.draft_tok = nc_pick_with_noise(d, s.seed, s.draft_pos);
++        }
++    }
++    if (s.due_tok >= 0) {
++        if (!seats_slot_free()) return true;
++        s.front = S.pushed.load(std::memory_order_relaxed);
++        const int t = s.due_tok;
++        s.due_tok = -1;
++        moved = true;
++        if (!seat_push(k, t, s.due_restore, s.due_row, false, false, err)) return false;
++    }
++    auto& f = S.pass[s.front % Impl::Seats::RING];
++    if (!s.truth && f.parts.load(std::memory_order_acquire) >= last && cudaEventQuery(S.ev[(size_t)last - 1][s.front % Impl::Seats::RING]) == cudaSuccess) {
++        if (!seat_last(k, err)) return false;
++        moved = true;
++    }
++    // The drafter keeps an entry for every certain token, also while the drafts come from the text.
++    if (!s.drafting) for (; s.mtp_next < f.pos; ++s.mtp_next) {
++        const void* h = seat_state_before(k, s.mtp_next, f.pos - 1);
++        if (!h || !seat_mtp(k, s.mtp_next, h, nullptr, false, err)) return h == nullptr;
++        moved = true;
++    }
++    return true;
++}
++
++// New drafts, where the cards have time for them.
++bool NcEngine::seats_drafts(bool& moved, std::string& err) {
++    auto& S = *impl_->seats;
++    const int last = (int)S.ctx.size() - 1;
++    int order[64], n = 0, busy = 0;
++    for (int k = 0; k < (int)S.seat.size(); ++k) {
++        const auto& s = S.seat[(size_t)k];
++        if (s.phase.load(std::memory_order_relaxed) != Impl::Seats::WRITE) continue;
++        busy += (int)s.truth + (int)s.drafting;
++        if (n < 64) order[n++] = k;
++    }
++    if (n == 0) return true;
++    auto front_of = [&](int k) -> NcSeatPass& { return S.pass[S.seat[(size_t)k].front % Impl::Seats::RING]; };
++    auto ahead = [&](int k) { return S.seat[(size_t)k].tail - front_of(k).pos; };
++    auto open = [&](int k) {                         // may this seat have another draft at all?
++        const auto& s = S.seat[(size_t)k];
++        return s.due_tok < 0 && ahead(k) < s.left - 1 && s.tail + 2 < opts_.max_ctx && (s.sp.temp <= 0.0f || (s.sp.min_p > 0.0f && s.sp.min_p < 1.0f));
++    };
++    int ready = 0;
++    for (int i = 0; i < n; ++i) if (open(order[i])) order[ready++] = order[i];
++    if (ready == 0) return true;
++    std::stable_sort(order, order + ready, [&](int a, int b) { return ahead(a) < ahead(b); });   // the shortest line first
++    const int window = nc_seat_window(n, opts_.draft_line), copies = std::max(window, NcLine::COPY / n);
++    const uint64_t no = S.pushed.load(std::memory_order_relaxed);
++    bool idle = cudaEventQuery(S.ev[0][(no - 1) % Impl::Seats::RING]) == cudaSuccess;   // the first card is through with the newest pass
++    for (int i = 0; i < ready; ++i) {
++        const int k = order[i];
++        auto& s = S.seat[(size_t)k];
++        const int copy = s.text.better_than_drafter() ? s.text.guess(NcTextLookup::N) : -1;
++        int t = -1;
++        if (copy >= 0) {                             // one behind the other: a wrong draft must not leave a queue on the first card
++            if (ahead(k) < copies && idle) t = copy;
++        } else if (s.draft_tok >= 0 && (n == 1 || idle)) t = s.draft_tok;
++        if (t < 0 || !S.rows.can_draft() || !seats_slot_free()) continue;
++        s.draft_tok = -1;
++        if (!seat_push(k, t, -1, S.rows.take(k), false, copy >= 0, err)) return false;
++        moved = true;
++        idle = false;
++    }
++    if (busy > (n == 1 ? 1 : 0)) return true;        // the last card works for the certain tokens first
++    for (int i = 0; i < ready; ++i) {
++        const int k = order[i];
++        auto& s = S.seat[(size_t)k];
++        if (s.drafting || s.draft_tok >= 0 || s.mtp_next > s.tail || ahead(k) >= window || !open(k)) continue;
++        if (s.text.better_than_drafter() && s.text.guess(NcTextLookup::N) >= 0) continue;
++        if (n == 1 && ahead(k) >= 2 && !s.truth && last >= 3) {   // when the front pass is one card away and enough drafts follow it, the drafter waits
++            auto& f = front_of(k);
++            if (f.parts.load(std::memory_order_acquire) >= last - 1 && cudaEventQuery(S.ev[(size_t)last - 2][s.front % Impl::Seats::RING]) == cudaSuccess) continue;
++        }
++        moved = true;
++        return seat_draft(k, err);
++    }
++    return true;
++}
++
++// Nothing can be trusted any more: everybody who waits is told, and new requests are turned away.
++void NcEngine::seats_fail(const std::string& what) {
++    auto& S = *impl_->seats;
++    S.failed = true;
++    { std::lock_guard<std::mutex> lk(S.mu); if (S.err.empty()) S.err = what; }
++    std::fprintf(stderr, "[nc] --parallel: %s\n", seats_error().c_str());
++    for (auto& s : S.seat) {
++        if (s.phase.load() == Impl::Seats::REST) continue;
++        s.phase = Impl::Seats::REST;
++        { std::lock_guard<std::mutex> lk(s.mu); s.err = seats_error(); s.done = s.rest = true; }
++        s.cv.notify_all();
++    }
++}
++
++void NcEngine::seats_loop() {
++    auto& S = *impl_->seats;
++    auto working = [&] { for (const auto& s : S.seat) if (s.phase.load(std::memory_order_acquire) != Impl::Seats::REST) return true; return false; };
++    std::vector<int> order(S.seat.size());
++    for (int idle = 0;;) {
++        if (S.quit.load()) return;
++        if (!working()) {
++            std::unique_lock<std::mutex> lk(S.mu);
++            S.run = false;
++            S.cv_work.wait(lk, [&] { return S.quit.load() || working(); });
++            if (S.quit) return;
++            S.run = true;
++            lk.unlock();
++            S.cv_work.notify_all();                  // the helpers
++        }
++        bool moved = false, ok = true;
++        std::string err;
++        for (size_t k = 0; k < order.size(); ++k) order[k] = (int)k;
++        std::sort(order.begin(), order.end(), [&](int a, int b) { return S.seat[(size_t)a].front < S.seat[(size_t)b].front; });   // the oldest first
++        for (size_t i = 0; i < order.size() && ok; ++i) ok = seat_poll(order[i], moved, err);
++        ok = ok && seats_drafts(moved, err);
++        if (!ok || S.failed.load()) { seats_fail(err); continue; }
++        if (moved) idle = 0;
++        else if (++idle > 200000) std::this_thread::sleep_for(std::chrono::microseconds(30));
++        else NcLine::pause();
++    }
++}
+diff --git a/engine/src/nemochonk/nc_unit_test.cpp b/engine/src/nemochonk/nc_unit_test.cpp
+index 8ac9df3..bf357c4 100644
+--- a/engine/src/nemochonk/nc_unit_test.cpp
++++ b/engine/src/nemochonk/nc_unit_test.cpp
+@@ -5,6 +5,7 @@
+ #include "nc_elastic.hpp"
+ #include "nc_kernels.cuh"
+ #include "nc_line.hpp"
++#include "nc_seats.hpp"
+ #include "nc_mmproj.hpp"
+ #include "nc_tekken.hpp"
+ #include "nc_http_server.hpp"
+@@ -3471,6 +3472,47 @@ static bool test_text_lookup() {
+     return ok;
+ }
+ 
++// The rows several conversations share (nc_seats.hpp): a certain token finds one whatever the drafts have taken, and no row has two owners.
++static bool test_seat_rows() {
++    std::mt19937 rng(5);
++    long steps = 0, wrong = 0, drafts = 0;
++    for (int seats : {1, 2, 3, 4, 8}) {
++        NcRowPool p;
++        p.start(12, seats);
++        struct Line { std::deque<int> row; int back = -1; };        // rows of the tokens under way, and one that all cards still go back to
++        std::vector<Line> line((size_t)seats);
++        auto certain = [&](int k) { const int r = p.take(k); wrong += r < 0; line[(size_t)k].row.push_back(r); };
++        for (int i = 0; i < 20000; ++i, ++steps) {
++            const int k = (int)(rng() % (uint32_t)seats);
++            auto& l = line[(size_t)k];
++            const uint32_t r = rng() % 8;
++            if (l.back >= 0 && r < 5) { p.give(k, l.back); l.back = -1; }
++            else if (l.row.empty()) certain(k);
++            else if (r < 4) { if (p.can_draft()) { l.row.push_back(p.take(k)); ++drafts; } }
++            else if (l.back < 0) {                                   // the oldest token has its result
++                const int v = l.row.front();
++                l.row.pop_front();
++                if (!l.row.empty() && r < 6) p.give(k, v);           // it confirms the draft behind it
++                else {
++                    const bool drafted = !l.row.empty();
++                    for (int x : l.row) p.give(k, x);
++                    l.row.clear();
++                    if (drafted) l.back = v; else p.give(k, v);
++                    if (r == 7) { if (drafted) p.give(k, v); l.back = -1; } else certain(k);   // the end of this answer, or its next token
++                }
++            }
++            std::set<int> seen;
++            size_t held = 0;
++            for (const auto& x : line) { for (int q : x.row) seen.insert(q); held += x.row.size(); if (x.back >= 0) { seen.insert(x.back); ++held; } }
++            wrong += seen.size() != held || held + p.free_rows.size() != 12 || (int)p.free_rows.size() < p.without();
++        }
++    }
++    const bool windows = nc_seat_window(1, 8) == 8 && nc_seat_window(2, 4) == 3 && nc_seat_window(4, 4) == 1 && nc_seat_window(8, 4) == 1 && nc_seat_window(2, 1) == 1;
++    const bool ok = wrong == 0 && windows && drafts > 1000;
++    std::printf("[%s] Rows for several conversations: %ld steps, %ld drafts, %ld wrong\n", ok ? "PASS/CHECK" : "FAIL", steps, drafts, wrong);
++    return ok;
++}
++
+ // Tokens drawn with noise that belongs to the position have the distribution they are drawn from.
+ static bool test_pick_with_noise() {
+     NcSamplingDist d;
+@@ -3607,6 +3649,7 @@ int main(int argc, char** argv) {
+     ok &= test_card_dispatch();
+     ok &= test_row_candidates();
+     ok &= test_text_lookup();
++    ok &= test_seat_rows();
+     ok &= test_pick_with_noise();
+     ok &= test_head_two_looks();
+     ok &= test_q8_tc_parity();
+-- 
+2.56.1.windows.2
+

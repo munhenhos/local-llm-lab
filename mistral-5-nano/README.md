@@ -1,15 +1,15 @@
 # Mistral 5 Nano (95B-A7B) on eight small NVIDIA cards (patches for Strata)
 
-Eight patches against [Strata](https://github.com/Niko1221/Strata) v0.2.45.
+Ten patches against [Strata](https://github.com/Niko1221/Strata) v0.2.45.
 
 This started with Muse Glimmer 1.5: Strata ran it on one or two cards, and we made it work on [all eight](../README.md). That went well, so we decided to adapt the idea to Mistral 5 Nano. Mistral has its own engine inside Strata, so this is new code and not the same patch.
 
-Strata has two Mistral engines. The one in its downloads runs on one or two cards. The other one (`strata-nemochonk`, built from source) reads GGUF files and spreads the model over more cards, but the cards take turns: while one works, the others wait. With these patches they all work at the same time, both while reading a prompt and while writing the answer. In the tables, "Strata v0.2.45" is this second engine without the patches, on the same eight cards.
+Strata has two Mistral engines. The one in its downloads runs on one or two cards. The other one (`strata-nemochonk`, built from source) reads GGUF files and spreads the model over more cards, but the cards take turns: while one works, the others wait. With these patches they all work at the same time, both while reading a prompt and while writing the answer. Since 30 December there is also room for [several conversations at once](#several-conversations-at-once). In the tables, "Strata v0.2.45" is this second engine without the patches, on the same eight cards.
 
 **Status:** an experiment that works on one machine: an RTX 3080 10 GB, a 3060 Ti and six 3070s, each on PCIe 2.0 x1. It is not an official Strata version. The code was written with an AI assistant and tested by running it; read it before you rely on it.
 
 ## Results
-One request at a time, 96k context, 16-bit context storage, a community-modified MXFP4 GGUF (53 GB) with its MTP file (3.5 GB), completely on the cards: 5.3 to 8.4 GiB each, 59 GiB in total with all buffers. Temperature 1.0, low reasoning effort.
+One request at a time, 96k context, 16-bit context storage, a community-modified MXFP4 GGUF (53 GB) with its MTP file (3.5 GB), completely on the cards: 5.3 to 8.4 GiB each, 59 GiB in total with all buffers. Temperature 1.0, low reasoning effort. All speeds were measured with the cards limited to 150 W (the 3080 to 220 W); at 135 W and 190 W they are 1 to 3 % lower.
 
 **Reading (tokens per second)**
 
@@ -42,6 +42,55 @@ Empty: not measured.
 
 Answers that repeat text from the prompt are faster still: a small change in a 1,900-token program 202, a corrected text 267, a table 193, a summary with quotes 198.
 
+## Several conversations at once
+Strata v0.2.45 answers one request after the other. With `--parallel 4` four conversations share the cards, each with its own 96k context. To make room for them the context is stored in 8 bits (`--kv q8_0`) instead of 16.
+
+**Four requests of the same kind sent together, 500 tokens each (tokens per second, all four added up)**
+
+| Kind of text | Strata v0.2.45 | with the patches |
+|---|---|---|
+| Code | 48 | 303 |
+| Agent | 45 | 251 |
+| Role play | 48 | 300 |
+| Research | 28 | 189 |
+| Math | 53 | 301 |
+| Chat | 47 | 287 |
+| Summary | 46 | 273 |
+| Translation | 48 | 306 |
+| **Average** | 45 | 276 |
+
+With Strata v0.2.45 the last of the four answers starts after 38 s on average, with the patches after 2.3 s.
+
+| Conversations writing | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| All together, tokens per second | 125 | 232 | 298 | 360 |
+
+**Reading and writing in this mode, one request at a time**
+
+| Prompt | Reading, tokens per second |
+|---|---|
+| 0.9k | 2,230 |
+| 3.6k | 4,094 |
+| 9.4k | 5,442 |
+| 18k | 6,600 |
+| 36k | 7,316 |
+
+Writing alone: 130 tokens per second on average over the eight kinds.
+
+Four long prompts sent together (4,465 tokens each) are read one after the other at 3,809 tokens per second. While one request reads 22k tokens, another one goes on writing at 48 tokens per second and never stops for more than 0.09 s; the prompt is then read at 4,500 instead of about 6,600.
+
+## Pictures
+Strata works out a picture partly on the card and partly with the processor. Behind our narrow PCIe slots that takes minutes. With `--mmproj-on-card 1` every step runs on one card, in 32 bits.
+
+| Picture | Seconds until the answer is complete, default | with `--mmproj-on-card 1` |
+|---|---|---|
+| Two shapes, 640 x 480 | 49 | 1.7 |
+| Receipt, 900 x 1,200 | 121 | 5.1 |
+| Bar chart, scaled to 1,540 x 1,176 | about 200 | 10 |
+
+It is a switch, off by default, because the result is not exactly the same: the default rounds every product to BF16, and this encoder is sensitive to it (mean cosine between the two 0.98 per picture token). Run in 32 bits, the original code gives the same result as the switch (cosine 1.0000). It needs 1 GB of free memory on one card, and 3 GB to keep the weights there too; otherwise they are sent for each picture, which adds about 5 s on our slots.
+
+## Tasks
 **Tasks with a checkable answer** (17 code and 11 English tasks a round, three rounds, temperature 0.3)
 
 | | Code | English | Time per round |
@@ -66,12 +115,14 @@ One round with high effort: 15/17 and 10/11 in 493 s. Two of the three misses we
 | 6 | only the tokens that survive `min_p` leave the card, not the whole row of 262,144 values |
 | 7 | reading: a faster tensor-core kernel for the experts, large Q8_0 matrices multiplied without unpacking them first, a faster form of the recurrence for RTX 30 cards, hand-over in parts, piece size by prompt length |
 | 8 | writing: `--draft-line N`. Every token is a pass of its own through the cards, and guesses for the next ones follow right behind it. A wrong guess is dropped and the cards go back to the state before it. Guesses come from the model's MTP head or from an earlier passage of the text, whichever has been right more often. Also a two-step choice of the next token with a 4-bit copy of the output matrix |
+| 9 | `--parallel N`: several conversations at once, each with its own context. One request reads its prompt while the others write; on every card the tokens of the writers go first, and a prompt waits for them in pieces of 512. A conversation that writes alone fills the line of cards with guesses, several fill it with their certain tokens and few guesses. Also pictures (`--mmproj`) in this mode and `GET /slots` |
+| 10 | `--mmproj-on-card 1`: the whole picture encoder on one card, in 32 bits |
 
 ## Use
 ```
 git clone https://github.com/munhenhos/local-llm-lab
 git clone https://github.com/Niko1221/Strata && cd Strata && git checkout v0.2.45
-git apply ../local-llm-lab/mistral-5-nano/000*.patch
+git apply ../local-llm-lab/mistral-5-nano/00*.patch
 cmake -S engine/src/nemochonk -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
 ninja -C build strata-nemochonk
 ```
@@ -86,20 +137,27 @@ build/strata-nemochonk --model <first part of the GGUF> --mtp-gguf <MTP file> --
 ```
 It answers OpenAI-style requests on that port. `--draft-line` needs three or more cards and every expert on its card.
 
+For four conversations at once: `--parallel 4 --kv q8_0` instead of `--kv bf16`; the rest stays. It loads in about two minutes and then uses up to 7.8 of 8 GB on our cards. `--parallel` needs a GGUF model, `--draft-line` and `--port`, and does not go together with `--elastic`, `--peer-device` and `--lookup`.
+
+For pictures: `--mmproj mmproj-Q8_0.gguf`, and `--mmproj-on-card 1` if your cards sit behind narrow slots.
+
 ## Same question, same words?
 Not always, with or without the patches: the engine adds up the experts of a token in whatever order the card finishes them, so the last digits differ between runs and sometimes tip a close choice. Guesses do not change the text: the model's own result decides every token, with the same random numbers for the guess and the real token.
 
 ## Checked
 - The unit tests of the engine pass, with new ones for the parts above.
 - Every patch builds; 7 and 8 were also run one by one.
-- Copying one line out of 28k tokens: 3 of 3. One line out of texts of 1.6k to 95k tokens: right, except one line at 6k where the unpatched calculation gives the same wrong line.
+- Finding one numbered line in a long list of random words and copying it: 79 of 80 right at 4.4k tokens, 19 of 24 at 36k. The wrong answer is almost always the neighbouring line. Strata v0.2.45 without the patches gives the same wrong lines for all five (and the one at 4.4k), and with a 16-bit context they stay the same, so this is the model file and not the patches.
 - Endurance: aborted requests, 12 requests at once, changing settings in one conversation, 4,500 tokens in one answer, a context filled to its last token. 129 checked answers in a random mix, none wrong.
+- With `--parallel 4`: six clients at once for two minutes, 206 of 206 checked answers right, longest wait 9 s. Pictures read correctly alone, beside three writers and two at once.
 
 ## Known limits
-- One request at a time; others wait in a queue.
+- Without `--parallel` one request at a time; others wait in a queue.
+- Prompts are read one after the other, also with `--parallel`.
+- With `--parallel` a new request can only continue a conversation that is still in one of the places; the oldest one makes room.
 - `min_p 0` is slow (about 25 tokens per second), because then the whole row of 262,144 values goes to the processor for every token. Any `min_p` above 0 avoids that.
 - All results are from one machine under Linux, built with CUDA 13.1 for RTX 30 cards (sm_86). Other card counts and generations are not covered.
 - We haven't tested it on Mac, Intel or AMD GPUs yet, but we plan to test on AMD in due time. So far the engine's core has only been compiled for AMD (ROCm 7.2.4, gfx1030), not run.
-- Not tried: images, `--kv q8_0` together with `--draft-line`, experts in main memory together with `--draft-line` (it switches itself off then).
+- Not tried: experts in main memory together with `--draft-line` (it switches itself off then).
 
 MIT licence, the same as Strata (see `LICENSE`).

@@ -1,0 +1,497 @@
+From faebff7698fa4b25135edad5ced7845563a17880 Mon Sep 17 00:00:00 2001
+From: munhenhos <38038674+munhenhos@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:58:11 +0000
+Subject: [PATCH 10/10] --mmproj-on-card 1: the whole picture encoder on one
+ card, in 32 bits
+
+The encoder sent the weights and every intermediate result back and forth for each of its 30 layers and did the rest on one
+processor thread: 49 to 200 s per picture behind PCIe 2.0 x1.  With the switch every step runs on the card, in short kernels on a
+low-priority stream, so that conversations go first: 1.7 to 10 s.  The weights stay on the card when they fit there beside the
+work space of the largest picture (3 GB together), otherwise they are sent for each picture (1 GB).
+
+Off by default, because the result is not the same: the default rounds every product to BF16, and this encoder is sensitive to
+it (mean cosine 0.98 per picture token between the two).  Run in 32 bits, the default way gives the same tokens as the switch
+(cosine 1.0000).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ engine/src/nemochonk/nc_engine.cu  |   4 +-
+ engine/src/nemochonk/nc_engine.hpp |   1 +
+ engine/src/nemochonk/nc_main.cpp   |   4 +
+ engine/src/nemochonk/nc_mmproj.hpp | 340 ++++++++++++++++++++++++++---
+ 4 files changed, 320 insertions(+), 29 deletions(-)
+
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+index 5c59334..49dbe87 100644
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -4845,8 +4845,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+             size_t f = 0, t = 0;
+             if (cudaSetDevice(d) == cudaSuccess && cudaMemGetInfo(&f, &t) == cudaSuccess && f > most) { most = f; dev = d; }
+         }
+-        if (!impl_->mmproj.load(opts.mmproj_path, dev, err)) return false;
+-        if (!opts.quiet) std::fprintf(stderr, "[nc] Pictures: GPU %d (%zu MiB free)\n", dev, most >> 20);
++        if (!impl_->mmproj.load(opts.mmproj_path, dev, err, opts.mmproj_on_card)) return false;
++        if (!opts.quiet) std::fprintf(stderr, "[nc] Pictures: GPU %d (%zu MiB free)%s\n", dev, most >> 20, !opts.mmproj_on_card ? "" : impl_->mmproj.weights_on_card() ? ", every step there, weights too" : ", every step there, weights sent for each picture");
+         if (impl_->mmproj.config().projection_dim != cfg_.dim) {
+             err = "mmproj projection_dim (" + std::to_string(impl_->mmproj.config().projection_dim) +
+                   ") != model dim (" + std::to_string(cfg_.dim) + ")";
+diff --git a/engine/src/nemochonk/nc_engine.hpp b/engine/src/nemochonk/nc_engine.hpp
+index e97343e..4761736 100644
+--- a/engine/src/nemochonk/nc_engine.hpp
++++ b/engine/src/nemochonk/nc_engine.hpp
+@@ -54,6 +54,7 @@ struct NcEngineOpts {
+     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
+     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
+     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
++    bool mmproj_on_card = false;        // --mmproj-on-card 1: pictures entirely on one card, in 32 bits
+     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
+     bool quiet = false;
+ };
+diff --git a/engine/src/nemochonk/nc_main.cpp b/engine/src/nemochonk/nc_main.cpp
+index d490fa2..5217131 100644
+--- a/engine/src/nemochonk/nc_main.cpp
++++ b/engine/src/nemochonk/nc_main.cpp
+@@ -151,6 +151,9 @@ void print_usage() {
+         "                         captured runs as before\n"
+         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
+         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
++        "  --mmproj-on-card 0|1   Pictures: 1 = every step on one card, in 32 bits; much faster behind narrow PCIe links, needs\n"
++        "                         1 GB of free VRAM there, 3 GB to keep the weights too. The result differs a little from the\n"
++        "                         default (0), which rounds to BF16\n"
+         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
+         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
+         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
+@@ -849,6 +852,7 @@ int main(int argc, char** argv) {
+         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
+         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
+         else if (a == "--mmproj") opts.mmproj_path = nx();
++        else if (a == "--mmproj-on-card") opts.mmproj_on_card = std::atoi(nx().c_str()) != 0;
+         else if (a == "--image") image_path = nx();
+         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
+         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
+diff --git a/engine/src/nemochonk/nc_mmproj.hpp b/engine/src/nemochonk/nc_mmproj.hpp
+index ab2ae68..cfdc288 100644
+--- a/engine/src/nemochonk/nc_mmproj.hpp
++++ b/engine/src/nemochonk/nc_mmproj.hpp
+@@ -5,6 +5,7 @@
+ 
+ #include <cublas_v2.h>
+ #include <cuda_bf16.h>
++#include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
+@@ -14,6 +15,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ #if defined(NC_MMPROJ_STB_IMPL) && !defined(STB_IMAGE_IMPLEMENTATION)
+@@ -67,6 +69,56 @@ __global__ void k_mmproj_softmax_rows(float* __restrict__ scores, int N, float s
+     const float inv_sum = 1.0f / fmaxf(s_red[0], 1e-12f);
+     for (int j = threadIdx.x; j < N; j += blockDim.x) r[j] *= inv_sum;
+ }
++
++// The other steps of the encoder, one element per thread.
++template <class Op> __global__ void k_mmproj_each(int64_t n, Op op) {
++    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) op(i);
++}
++struct NcMmUnpack {                                  // a tensor of the file -> 32 bits
++    const uint8_t* in; float* out; NcQuantType type;
++    __device__ void operator()(int64_t i) const {
++        const uint8_t* b = in + (i >> 5) * 34;
++        out[i] = type == NcQuantType::Q8_0 ? __half2float(*(const __half*)b) * (float)(int8_t)b[2 + (i & 31)] : __half2float(((const __half*)in)[i]);
++    }
++};
++struct NcMmRope {                                    // t [tokens, heads, hd], turned pair by pair
++    float* t; const float* c; const float* s; int H, hd;
++    __device__ void operator()(int64_t i) const {
++        const int64_t tok = i / (H / 2);
++        const int at = (int)(i % (H / 2)) * 2, d = at % hd;
++        float* v = t + tok * H + at;
++        const float co = c[tok * hd + d], si = s[tok * hd + d], a = v[0], b = v[1];
++        v[0] = a * co - b * si;
++        v[1] = a * si + b * co;
++    }
++};
++struct NcMmGate { float* g; const float* u; __device__ void operator()(int64_t i) const { g[i] = g[i] / (1.0f + __expf(-g[i])) * u[i]; } };
++struct NcMmGelu { float* x; __device__ void operator()(int64_t i) const { x[i] = 0.5f * x[i] * (1.0f + erff(x[i] * 0.7071067811865475f)); } };
++struct NcMmAdd  { float* x; const float* y; __device__ void operator()(int64_t i) const { x[i] += y[i]; } };
++struct NcMmMerge {                                   // sm x sm patches side by side, channel first
++    const float* x; float* out; int nw, sm, H;
++    __device__ void operator()(int64_t i) const {
++        const int64_t in = i % ((int64_t)sm * sm * H), m = i / ((int64_t)sm * sm * H);
++        const int c = (int)(in / (sm * sm)), dy = (int)(in % (sm * sm)) / sm, dx = (int)(in % sm);
++        const int64_t my = m / (nw / sm), mx = m % (nw / sm);
++        out[i] = x[((my * sm + dy) * nw + mx * sm + dx) * H + c];
++    }
++};
++// One row per block: out = x / rms(x) * w; out may be x.
++__global__ void k_mmproj_norm(const float* x, float* out, const float* __restrict__ w, int dim, float eps) {
++    const float* r = x + (int64_t)blockIdx.x * dim;
++    float s = 0.0f;
++    for (int c = threadIdx.x; c < dim; c += blockDim.x) s += r[c] * r[c];
++    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
++    __shared__ float part[32];
++    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
++    __syncthreads();
++    s = 0.0f;
++    for (int k = 0; k < (int)(blockDim.x >> 5); ++k) s += part[k];
++    const float inv = 1.0f / sqrtf(s / dim + eps);
++    __syncthreads();                                 // the whole row is read before it is written
++    for (int c = threadIdx.x; c < dim; c += blockDim.x) out[(int64_t)blockIdx.x * dim + c] = r[c] * inv * w[c];
++}
+ #endif
+ 
+ struct NcMmprojConfig {
+@@ -136,16 +188,22 @@ inline bool parse_mmproj_config(const NcGgufDir& gguf, NcMmprojConfig& cfg, std:
+     return true;
+ }
+ 
++#ifdef __CUDACC__
++inline namespace on_card {                           // not the same class as in files compiled without CUDA
++#endif
+ class NcMmprojEncoder {
+ public:
+     ~NcMmprojEncoder() { unload(); }
+ 
+     bool is_loaded() const { return loaded_; }
+     const NcMmprojConfig& config() const { return cfg_; }
++    bool weights_on_card() const { return kept_ != nullptr; }
+ 
+-    bool load(const std::string& path, int cuda_dev, std::string& err) {
++    // on_card: every step on that card, in 32 bits (--mmproj-on-card 1).
++    bool load(const std::string& path, int cuda_dev, std::string& err, bool on_card = false) {
+         unload();
+         cuda_dev_ = cuda_dev;
++        on_card_ = on_card;
+         if (!gguf_.open(path, err)) return false;
+         if (!parse_mmproj_config(gguf_, cfg_, err)) { gguf_.close(); return false; }
+ 
+@@ -164,12 +222,22 @@ public:
+             if (!gguf_.read_tensor_f32(p + ".ln1.weight", ln1_[(size_t)i], err)) return false;
+             if (!gguf_.read_tensor_f32(p + ".ln2.weight", ln2_[(size_t)i], err)) return false;
+         }
++#ifdef __CUDACC__
++        if (on_card_ && !place_weights(err)) return false;
++#else
++        if (on_card_) { err = "--mmproj-on-card needs a CUDA build"; return false; }
++#endif
+         loaded_ = true;
+         return true;
+     }
+ 
+     void unload() {
+         loaded_ = false;
++#ifdef __CUDACC__
++        if (kept_) { cudaSetDevice(cuda_dev_); cudaFree(kept_); }
++#endif
++        kept_ = nullptr;
++        off_.clear();
+         gguf_.close();
+         patch_embd_.clear();
+         pre_ln_.clear();
+@@ -262,6 +330,14 @@ public:
+         const int ps = cfg_.patch_size;
+         const int nh = dst_h / ps;
+         const int nw = dst_w / ps;
++#ifdef __CUDACC__
++        if (on_card_) {
++            std::vector<float> pic;
++            if (!encode_on_card(img, nh, nw, pic, err)) return false;
++            pack(pic, nh, nw, out_bf16, out_tokens);
++            return true;
++        }
++#endif
+         const int N = nh * nw;
+         const int H = cfg_.hidden_size;
+         const int F = cfg_.ffn_size;
+@@ -501,32 +577,7 @@ public:
+                 }
+                 ok = gpu_linear("mm.2.weight", p1, M, cfg_.projection_dim, cfg_.projection_dim, p2);
+             }
+-            if (ok) {
+-                const bool has_brk = !img_break_.empty() && (int)img_break_.size() == cfg_.projection_dim;
+-                out_tokens = has_brk ? (mh * mw + std::max(0, mh - 1)) : M;
+-                out_bf16.resize((size_t)out_tokens * cfg_.projection_dim);
+-                size_t wpos = 0;
+-                for (int my = 0; my < mh; ++my) {
+-                    for (int mx = 0; mx < mw; ++mx) {
+-                        const float* src = p2.data() + (size_t)(my * mw + mx) * cfg_.projection_dim;
+-                        for (int d = 0; d < cfg_.projection_dim; ++d) {
+-                            out_bf16[wpos++] = nc_dq::f32_to_bf16_rn(src[d]);
+-                        }
+-                    }
+-                    if (has_brk && my + 1 < mh) {
+-                        for (int d = 0; d < cfg_.projection_dim; ++d) {
+-                            out_bf16[wpos++] = nc_dq::f32_to_bf16_rn(img_break_[(size_t)d]);
+-                        }
+-                    }
+-                }
+-                double sum2 = 0.0; int nans = 0;
+-                for (float v_i : p2) {
+-                    if (!std::isfinite(v_i)) nans++;
+-                    else sum2 += (double)v_i * v_i;
+-                }
+-                std::fprintf(stderr, "[mmproj] %dx%d -> %dx%d patches -> %d vision tokens (rms=%.4f, nans=%d)\n",
+-                             dst_w, dst_h, nw, nh, out_tokens, std::sqrt(sum2 / std::max<size_t>(1, p2.size())), nans);
+-            }
++            if (ok) pack(p2, nh, nw, out_bf16, out_tokens);
+         }
+ 
+         cudaFree(d_w);
+@@ -542,6 +593,234 @@ public:
+     }
+ 
+ private:
++    // The picture's tokens [mh * mw, projection_dim] with a break after every row but the last.
++    void pack(const std::vector<float>& p2, int nh, int nw, std::vector<uint16_t>& out_bf16, int& out_tokens) const {
++        const int mh = nh / cfg_.spatial_merge_size, mw = nw / cfg_.spatial_merge_size;
++        const bool has_brk = !img_break_.empty() && (int)img_break_.size() == cfg_.projection_dim;
++        out_tokens = has_brk ? (mh * mw + std::max(0, mh - 1)) : mh * mw;
++        out_bf16.resize((size_t)out_tokens * cfg_.projection_dim);
++        size_t wpos = 0;
++        for (int my = 0; my < mh; ++my) {
++            for (int mx = 0; mx < mw; ++mx) {
++                const float* src = p2.data() + (size_t)(my * mw + mx) * cfg_.projection_dim;
++                for (int d = 0; d < cfg_.projection_dim; ++d) {
++                    out_bf16[wpos++] = nc_dq::f32_to_bf16_rn(src[d]);
++                }
++            }
++            if (has_brk && my + 1 < mh) {
++                for (int d = 0; d < cfg_.projection_dim; ++d) {
++                    out_bf16[wpos++] = nc_dq::f32_to_bf16_rn(img_break_[(size_t)d]);
++                }
++            }
++        }
++        double sum2 = 0.0; int nans = 0;
++        for (float v_i : p2) {
++            if (!std::isfinite(v_i)) nans++;
++            else sum2 += (double)v_i * v_i;
++        }
++        std::fprintf(stderr, "[mmproj] %dx%d -> %dx%d patches -> %d vision tokens (rms=%.4f, nans=%d)\n",
++                     nw * cfg_.patch_size, nh * cfg_.patch_size, nw, nh, out_tokens, std::sqrt(sum2 / std::max<size_t>(1, p2.size())), nans);
++    }
++
++#ifdef __CUDACC__
++    static constexpr int kRows = 1024;               // rows of one matrix product: short enough that others get their turn
++    static constexpr size_t kScores = 32u << 20;     // attention scores at once
++
++    struct Room {                                    // where everything lies in the work space of one picture
++        size_t n = 0;
++        size_t take(size_t bytes) { size_t at = n; n += (bytes + 255) / 256 * 256; return at; }
++    };
++    struct Plan { size_t x, hn, q, k, v, o, co, si, g, u, w[3], raw, sc, fix, total; int rows, score_rows; };
++    Plan plan(int N) const {
++        const size_t H = cfg_.hidden_size, F = cfg_.ffn_size, D = cfg_.projection_dim;
++        Plan p; Room r;
++        p.rows = std::min(N, kRows);
++        p.score_rows = (int)std::clamp<size_t>(kScores / N, 1, N);
++        for (size_t* at : {&p.x, &p.hn, &p.q, &p.k, &p.v, &p.o}) *at = r.take(N * std::max(H, D / (cfg_.spatial_merge_size * cfg_.spatial_merge_size) + 1) * 4);
++        p.co = r.take((size_t)N * (H / cfg_.head_count) * 4);
++        p.si = r.take((size_t)N * (H / cfg_.head_count) * 4);
++        p.g = r.take(p.rows * F * 4);
++        p.u = r.take(p.rows * F * 4);
++        for (size_t& at : p.w) at = r.take(std::max({H * F, H * H, D * D}) * 4);
++        p.sc = r.take((size_t)p.score_rows * N * 4);
++        p.raw = r.take(kept_ ? 0 : max_raw_);
++        p.fix = r.take(kept_ ? 0 : small_bytes_);
++        p.total = r.n;
++        return p;
++    }
++
++    // What load() has read as 32-bit numbers, whatever the file's format.
++    template <class Fn> void small_tensors(Fn fn) const {
++        fn("v.patch_embd.weight", patch_embd_);
++        fn("v.pre_ln.weight", pre_ln_);
++        fn("mm.input_norm.weight", mm_input_norm_);
++        fn("mm.patch_merger.weight", mm_patch_merger_);
++        for (int b = 0; b < cfg_.block_count; ++b) {
++            fn("v.blk." + std::to_string(b) + ".ln1.weight", ln1_[(size_t)b]);
++            fn("v.blk." + std::to_string(b) + ".ln2.weight", ln2_[(size_t)b]);
++        }
++    }
++
++    // Over a narrow link (PCIe x1) sending 1.7 GB for every picture takes seconds: the weights stay on the card when they fit
++    // there beside the work space of the largest picture. The small tensors come first.
++    bool place_weights(std::string& err) {
++        Room all;
++        small_tensors([&](const std::string& name, const std::vector<float>& v) { off_[name] = all.take(v.size() * 4); });
++        small_bytes_ = all.n;
++        max_raw_ = 0;
++        for (const auto& [name, t] : gguf_.tensors()) {
++            if (off_.count(name)) continue;
++            off_[name] = all.take(t.nbytes);
++            max_raw_ = std::max<size_t>(max_raw_, t.nbytes);
++        }
++        const int side = cfg_.image_size / cfg_.patch_size;
++        size_t free_b = 0, total_b = 0;
++        cudaSetDevice(cuda_dev_);
++        cudaMemGetInfo(&free_b, &total_b);
++        if (free_b < all.n + plan(side * side).total + (256u << 20) || cudaMalloc(&kept_, all.n) != cudaSuccess) { kept_ = nullptr; return true; }
++        small_tensors([&](const std::string& name, const std::vector<float>& v) { cudaMemcpy((char*)kept_ + off_[name], v.data(), v.size() * 4, cudaMemcpyHostToDevice); });
++        for (const auto& [name, at] : off_)
++            if (at >= small_bytes_ && !send(name, (char*)kept_ + at, nullptr, err)) return false;
++        return true;
++    }
++    bool send(const std::string& name, void* to, cudaStream_t st, std::string& err) const {
++        std::vector<uint8_t> b((size_t)gguf_.find(name)->nbytes);
++        if (!gguf_.read_tensor(name, b.data(), b.size(), err)) return false;
++        if ((st ? cudaMemcpyAsync(to, b.data(), b.size(), cudaMemcpyHostToDevice, st) : cudaMemcpy(to, b.data(), b.size(), cudaMemcpyHostToDevice)) == cudaSuccess) return true;
++        err = "mmproj upload failed for " + name;
++        return false;
++    }
++
++    // --mmproj-on-card 1: all steps on the card, nothing goes back and forth: img [3, height, width] -> out [tokens, projection_dim].
++    // 32 bits throughout, so the tokens are not those of the way above, which rounds every product to BF16 (mean cosine 0.98).
++    bool encode_on_card(const std::vector<float>& img, int nh, int nw, std::vector<float>& out, std::string& err) const {
++        const int ps = cfg_.patch_size, N = nh * nw, H = cfg_.hidden_size, F = cfg_.ffn_size, D = cfg_.projection_dim;
++        const int heads = cfg_.head_count, hd = H / heads, sm = cfg_.spatial_merge_size, M = N / (sm * sm), P = 3 * ps * ps;
++        const Plan p = plan(N);
++        struct Hold {
++            void* mem = nullptr; cudaStream_t st = nullptr; cublasHandle_t blas = nullptr;
++            ~Hold() { if (st) cudaStreamSynchronize(st); if (blas) cublasDestroy(blas); if (st) cudaStreamDestroy(st); if (mem) cudaFree(mem); }
++        } h;
++        cudaSetDevice(cuda_dev_);
++        int low = 0, high = 0;
++        cudaDeviceGetStreamPriorityRange(&low, &high);   // conversations go first
++        if (cudaMalloc(&h.mem, p.total) != cudaSuccess || cudaStreamCreateWithPriority(&h.st, cudaStreamNonBlocking, low) != cudaSuccess ||
++            cublasCreate(&h.blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(h.blas, h.st) != CUBLAS_STATUS_SUCCESS) {
++            err = "no room for the picture on GPU " + std::to_string(cuda_dev_) + " (" + std::to_string(p.total >> 20) + " MiB)";
++            return false;
++        }
++        char* m = (char*)h.mem;
++        auto f = [&](size_t at) { return (float*)(m + at); };
++        float *x = f(p.x), *hn = f(p.hn), *q = f(p.q), *k = f(p.k), *v = f(p.v), *o = f(p.o), *g = f(p.g), *u = f(p.u), *sc = f(p.sc);
++        int bad = 0;
++        const float one = 1.0f, zero = 0.0f;
++
++        const char* fixed = kept_ ? (const char*)kept_ : m + p.fix;
++        if (!kept_) small_tensors([&](const std::string& name, const std::vector<float>& v) { cudaMemcpyAsync(m + p.fix + off_.at(name), v.data(), v.size() * 4, cudaMemcpyHostToDevice, h.st); });
++        auto vec = [&](const std::string& name) { return (const float*)(fixed + off_.at(name)); };
++        auto each = [&](int64_t n, auto op) { k_mmproj_each<<<(int)std::clamp<int64_t>((n + 255) / 256, 1, 16384), 256, 0, h.st>>>(n, op); };
++        auto norm = [&](const float* in, float* to, const float* w) { k_mmproj_norm<<<N, 256, 0, h.st>>>(in, to, w, H, cfg_.norm_eps); };
++        auto weight = [&](const std::string& name, int slot, int in_d, int out_d) -> const float* {
++            const auto* t = gguf_.find(name);
++            float* to = f(p.w[slot]);
++            const int64_t n = (int64_t)in_d * out_d;
++            int64_t have = t ? 1 : 0;
++            for (size_t i = 0; t && i < t->dims.size(); ++i) have *= t->dims[i];
++            if (have != n) { err = "mmproj linear dim mismatch for " + name; return nullptr; }
++            if (t->qtype == NcQuantType::F32) {
++                if (kept_) return vec(name);
++                if (!send(name, to, h.st, err)) return nullptr;
++            } else if (t->qtype == NcQuantType::Q8_0 || t->qtype == NcQuantType::F16) {
++                const uint8_t* raw = kept_ ? (const uint8_t*)fixed + off_.at(name) : (const uint8_t*)m + p.raw;
++                if (!kept_ && !send(name, m + p.raw, h.st, err)) return nullptr;
++                each(n, NcMmUnpack{raw, to, t->qtype});
++            } else {                                 // other formats: unpacked by the processor
++                std::vector<float> wf;
++                if (!gguf_.read_tensor_f32(name, wf, err)) return nullptr;
++                cudaMemcpyAsync(to, wf.data(), wf.size() * 4, cudaMemcpyHostToDevice, h.st);
++            }
++            return to;
++        };
++        auto linear = [&](const float* w, const float* in, int rows, int in_d, int out_d, float* to) {
++            for (int r = 0; r < rows; r += p.rows)
++                bad |= cublasSgemm(h.blas, CUBLAS_OP_T, CUBLAS_OP_N, out_d, std::min(p.rows, rows - r), in_d, &one, w, in_d,
++                                   in + (int64_t)r * in_d, in_d, &zero, to + (int64_t)r * out_d, out_d);
++        };
++
++        // Patches in rows, then their embedding
++        {
++            const int W = nw * ps;
++            std::vector<float> rows((size_t)N * P);
++            for (int i = 0; i < N; ++i)
++                for (int c = 0; c < 3; ++c)
++                    for (int y = 0; y < ps; ++y)
++                        std::memcpy(&rows[((size_t)i * 3 + c) * ps * ps + y * ps],
++                                    &img[((size_t)c * nh * ps + (i / nw) * ps + y) * W + (i % nw) * ps], ps * sizeof(float));
++            std::vector<float> co((size_t)N * hd), si((size_t)N * hd);
++            build_2d_rope(nh, nw, hd, cfg_.rope_freq_base, co.data(), si.data());
++            cudaMemcpyAsync(q, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, h.st);
++            cudaMemcpyAsync(m + p.co, co.data(), co.size() * 4, cudaMemcpyHostToDevice, h.st);
++            cudaMemcpyAsync(m + p.si, si.data(), si.size() * 4, cudaMemcpyHostToDevice, h.st);
++        }
++        bad |= cublasSgemm(h.blas, CUBLAS_OP_T, CUBLAS_OP_N, H, N, P, &one, vec("v.patch_embd.weight"), P, q, P, &zero, x, H);
++        norm(x, x, vec("v.pre_ln.weight"));
++
++        for (int b = 0; b < cfg_.block_count; ++b) {
++            const std::string bp = "v.blk." + std::to_string(b);
++            norm(x, hn, vec(bp + ".ln1.weight"));
++            for (auto [name, to] : {std::pair<const char*, float*>{".attn_q.weight", q}, {".attn_k.weight", k}, {".attn_v.weight", v}}) {
++                const auto* w = weight(bp + name, 0, H, H);
++                if (!w) return false;
++                linear(w, hn, N, H, H, to);
++            }
++            each((int64_t)N * H / 2, NcMmRope{q, f(p.co), f(p.si), H, hd});
++            each((int64_t)N * H / 2, NcMmRope{k, f(p.co), f(p.si), H, hd});
++            for (int e = 0; e < heads; ++e) {
++                for (int r = 0; r < N; r += p.score_rows) {
++                    const int n = std::min(p.score_rows, N - r);
++                    bad |= cublasSgemm(h.blas, CUBLAS_OP_T, CUBLAS_OP_N, N, n, hd, &one, k + e * hd, H, q + (int64_t)r * H + e * hd, H, &zero, sc, N);
++                    k_mmproj_softmax_rows<<<n, 256, 0, h.st>>>(sc, N, 1.0f / std::sqrt((float)hd));
++                    bad |= cublasSgemm(h.blas, CUBLAS_OP_N, CUBLAS_OP_N, hd, n, N, &one, v + e * hd, H, sc, N, &zero, o + (int64_t)r * H + e * hd, H);
++                }
++            }
++            const auto* w = weight(bp + ".attn_out.weight", 0, H, H);
++            if (!w) return false;
++            linear(w, o, N, H, H, hn);
++            each((int64_t)N * H, NcMmAdd{x, hn});
++
++            norm(x, hn, vec(bp + ".ln2.weight"));
++            const auto *wg = weight(bp + ".ffn_gate.weight", 0, H, F), *wu = wg ? weight(bp + ".ffn_up.weight", 1, H, F) : nullptr,
++                       *wd = wu ? weight(bp + ".ffn_down.weight", 2, F, H) : nullptr;
++            if (!wd) return false;
++            for (int r = 0; r < N; r += p.rows) {
++                const int n = std::min(p.rows, N - r);
++                linear(wg, hn + (int64_t)r * H, n, H, F, g);
++                linear(wu, hn + (int64_t)r * H, n, H, F, u);
++                each((int64_t)n * F, NcMmGate{g, u});
++                linear(wd, g, n, F, H, o + (int64_t)r * H);
++            }
++            each((int64_t)N * H, NcMmAdd{x, o});
++            cudaStreamSynchronize(h.st);             // no long queue in front of the others' work
++        }
++
++        norm(x, x, vec("mm.input_norm.weight"));
++        each((int64_t)M * sm * sm * H, NcMmMerge{x, q, nw, sm, H});
++        bad |= cublasSgemm(h.blas, CUBLAS_OP_T, CUBLAS_OP_N, H, M, sm * sm * H, &one, vec("mm.patch_merger.weight"), sm * sm * H, q, sm * sm * H, &zero, k, H);
++        const auto* w1 = weight("mm.1.weight", 0, H, D);
++        const auto* w2 = w1 ? weight("mm.2.weight", 1, D, D) : nullptr;
++        if (!w2) return false;
++        linear(w1, k, M, H, D, v);
++        each((int64_t)M * D, NcMmGelu{v});
++        linear(w2, v, M, D, D, o);
++        out.resize((size_t)M * D);
++        if (cudaMemcpyAsync(out.data(), o, out.size() * 4, cudaMemcpyDeviceToHost, h.st) != cudaSuccess || cudaStreamSynchronize(h.st) != cudaSuccess || bad) {
++            err = "mmproj failed on the card";
++            return false;
++        }
++        return true;
++    }
++#endif
++
+     static void rmsnorm_inplace(float* x, const float* w, int rows, int dim, float eps) {
+         for (int r = 0; r < rows; ++r) {
+             float* row = x + (size_t)r * dim;
+@@ -630,6 +909,13 @@ private:
+     NcGgufDir gguf_;
+     std::vector<float> patch_embd_, pre_ln_, mm_input_norm_, mm_patch_merger_, img_break_;
+     std::vector<std::vector<float>> ln1_, ln2_;
++    bool on_card_ = false;
++    void* kept_ = nullptr;                           // all tensors on the card, when there is room
++    std::unordered_map<std::string, size_t> off_;    // their places
++    size_t small_bytes_ = 0, max_raw_ = 0;
+ };
++#ifdef __CUDACC__
++}
++#endif
+ 
+ } // namespace strata::nemochonk
+-- 
+2.56.1.windows.2
+
