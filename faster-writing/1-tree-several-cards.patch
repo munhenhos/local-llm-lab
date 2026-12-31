@@ -1,0 +1,91 @@
+diff --git a/engine/src/glimmer/glimmer_cpu_selector.hpp b/engine/src/glimmer/glimmer_cpu_selector.hpp
+index 144136bb5..574e8dd6e 100644
+--- a/engine/src/glimmer/glimmer_cpu_selector.hpp
++++ b/engine/src/glimmer/glimmer_cpu_selector.hpp
+@@ -255,7 +255,8 @@ public:
+         const CandT* cand,
+         const float* gate,
+         const uint8_t* cand_cnt,
+-        OutCandT* out_cands) const noexcept {
++        OutCandT* out_cands,
++        float beta = 1.0f) const noexcept {
+         if (!out_cands || !cand || r < 0 || r >= 15 || vocab_ <= 0) return 0;
+         if (pred_id < 0 || pred_id >= vocab_) pred_id = 0;
+         int row_cnt = cand_cnt ? static_cast<int>(cand_cnt[r]) : 16;
+@@ -275,7 +276,7 @@ public:
+                 ? (succ_ + static_cast<size_t>(succ.id) * static_cast<size_t>(rank_))
+                 : nullptr;
+             const float dot = cpu_dflash_bilinear_dot32(pred_row, succ_row, gate_row, rank_);
+-            out_cands[out_n].score = succ.score + dot;
++            out_cands[out_n].score = succ.score + beta * dot;
+             out_cands[out_n].id = succ.id;
+             ++out_n;
+         }
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+index 5334b18a8..02dd68867 100644
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -7788,6 +7788,8 @@ struct GlimmerEngine::Impl {
+             }
+         }
+         for (int d = lo; d <= hi; ++d) turn[d].give();
++    }
++
+     void forward_target_tree(const SpecTree& tree, int pos0,
+                              LogitMode logit_mode, bool capture_taps) {
+         if (paged_batch_active) {
+@@ -7799,12 +7801,14 @@ struct GlimmerEngine::Impl {
+         }
+         cur_pos0 = pos0;
+         const int H = model.cfg.n_embd;
+-        const bool gpu_emb = can_gpu_embed() && model.num_gpus == 1 && W <= std::max(kMaxChunk, kMaxSoloVerify);
++        const bool gpu_emb = can_gpu_embed() && !tp_active && W <= std::max(kMaxChunk, kMaxSoloVerify);   // as forward_target
+         if (gpu_emb) {
+             wait_h_tok();
+             std::memcpy(h_tok_ids.get(), tree.token_id.data(), static_cast<size_t>(W) * sizeof(int32_t));
+-            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+-            kernels::k_set_int<<<1, 1, 0, ws[0].stream>>>(ws[0].d_pos, pos0);
++            for (int d = model.num_gpus - 1; d >= 0; --d) {
++                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
++                kernels::k_set_int<<<1, 1, 0, ws[d].stream>>>(ws[d].d_pos, pos0);
++            }
+             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].d_tok_ids, h_tok_ids.get(),
+                                                static_cast<size_t>(W) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, ws[0].stream));
+@@ -9284,10 +9288,15 @@ struct GlimmerEngine::Impl {
+         auto draft_base_body = [&]() {
+             draft_propose_body_gpu(w, gpu_anchor_emb, /*gpu_sel_in_graph=*/false);
+         };
++        Turn turn;
++        turn.take(this, model.draft_device, 2, w.stream);
++        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+         if (!run_or_capture_graph(model.draft_device, w.stream, graph_draft_tree_base,
+                                   graph_draft_tree_base_state, draft_base_body, nullptr, /*warmup_first=*/true)) {
+             draft_base_body();
+         }
++        turn.give();
++        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+ 
+         if (model.selector_on_host && host_selector.ready()) {
+             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+@@ -9305,7 +9314,10 @@ struct GlimmerEngine::Impl {
+             bopt.max_nodes = eff_nodes;
+             bopt.max_depth = kSpecTreeMaxDepth;
+             bopt.stochastic = stochastic;
+-            bopt.draft_temp = draft_temp;
++            // Only the shape of the tree: what is kept is still decided by the target model.
++            static const float tree_beta = [] { const char* e = std::getenv("GLIMMER_TREE_BETA"); return e ? static_cast<float>(std::atof(e)) : 1.0f; }();
++            static const float tree_tau = [] { const char* e = std::getenv("GLIMMER_TREE_TAU"); const float v = e ? static_cast<float>(std::atof(e)) : 1.0f; return v > 0.05f ? v : 1.0f; }();
++            bopt.draft_temp = draft_temp * tree_tau;
+             bopt.max_suffix_graft = max_suf_graft;
+             bopt.min_chain_len = min_chain_len;
+             bopt.rng_seed = rng_seed;
+@@ -9316,7 +9328,7 @@ struct GlimmerEngine::Impl {
+                 [&](int step_r, int32_t pred_tok, SpecTreeCand out_cands[16]) -> int {
+                     return host_selector.score_step_cands(
+                         step_r, pred_tok, h_df_cands.get(), h_df_gate.get(),
+-                        h_df_cand_cnt.get(), out_cands);
++                        h_df_cand_cnt.get(), out_cands, tree_beta);
+                 },
+                 bopt, suf_toks, suf_len, branch_grafts, n_branch_grafts);
+ 

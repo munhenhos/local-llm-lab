@@ -2,6 +2,8 @@
 
 **Also here:** [Mistral 5 Nano on the same eight cards](mistral-5-nano/README.md), and [this patch for Strata v0.2.45](split-v0.2.45/README.md) in six parts.
 
+**New (31 December 2026):** [faster writing](faster-writing/README.md). About 37% faster with one conversation and 173 tokens per second with four at once, with a tree of guesses and cards that get work only when they are free.
+
 A patch against [Strata](https://github.com/Niko1221/Strata) v0.2.44 (engine 0.1.94, server 0.1.96). Strata's Glimmer engine runs on one or two cards; this lets it use up to eight, with `--parallel` conversations sharing the same weights.
 
 **Status:** an experiment that works on one machine: eight RTX 30 cards of 8 to 10 GB, each on PCIe 2.0 x1. It is not an official Strata version. The code was written with an AI assistant and tested by running it; read it before you rely on it.
