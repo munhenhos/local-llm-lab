@@ -42,3 +42,6 @@ Prefill in tokens per second on those eight cards:
 - With part 3 and the default chunk size, two conversations of 40k ran out of card memory on three 8-10 GB cards; `--prefill-chunk 1024` was needed there (measured on the v0.2.44 form).
 - The v0.2.45 form on two, three and four cards was not run. The v0.2.44 form was, see [`../split`](../split/README.md).
 - Two sm_120 cards, tensor parallel, `--slot-cache-mib` with lanes, SYCL and Metal builds, Golden-36.
+
+## Added on 1 January 2027
+`7-slot-reuse.patch`, to be applied last: a request that arrived just as a slot became free could overwrite data the finishing one still read. Also corrected: the comment in part 4 said the direct way to INT8 has the same rounding as the way over BF16. It doesn't: it rounds once instead of twice, and 3.8 % of the weights differ by one step.

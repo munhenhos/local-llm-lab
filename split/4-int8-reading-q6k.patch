@@ -34,7 +34,7 @@ index e2e042b..bd7e8d0 100644
      }
  }
  
-+// Q6_K tile (16 rows, all columns) -> INT8 with one scale per row, same rounding as BF16 + k_bf16_to_i8_rowscale but without
++// Q6_K tile (16 rows, all columns) -> INT8 with one scale per row, rounded once; BF16 + k_bf16_to_i8_rowscale rounds twice (3.8 % of the weights differ by one step). Without
 +// the BF16 panel between.  One block of 8 warps per tile: first the largest weight of each row, then the rounded weights.
 +__global__ void __launch_bounds__(256) k_dequant_q6k_tiled_i8_rowscale(
 +    const Q6KTiledChunk* __restrict__ src, int8_t* __restrict__ dst_i8,

@@ -49,3 +49,6 @@ INT8 = `GLIMMER_SM86_INT8_PREFILL=1`.
 - HIP and SYCL builds.
 - Golden-36 for parts 4 and 5.
 - #11757, #11456 and #11439 change the same reading loop as part 2; only one of them can go in.
+
+## Added on 1 January 2027
+`6-slot-reuse.patch`, to be applied last: a request that arrived just as a slot became free could overwrite data the finishing one still read. Also corrected: the comment in part 4 said the direct way to INT8 has the same rounding as the way over BF16. It doesn't: it rounds once instead of twice, and 3.8 % of the weights differ by one step.

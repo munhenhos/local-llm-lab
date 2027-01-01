@@ -1,0 +1,45 @@
+diff --git a/engine/src/glimmer/glimmer_main.cpp b/engine/src/glimmer/glimmer_main.cpp
+index 85760a0..5244780 100644
+--- a/engine/src/glimmer/glimmer_main.cpp
++++ b/engine/src/glimmer/glimmer_main.cpp
+@@ -406,14 +406,16 @@ private:
+ 
+     void work(Lane& ln) {
+         while (true) {
++            BgenCommand job;   // the worker's own: once the slot is free, submit() may already put the next one in ln.job
+             {
+                 std::unique_lock<std::mutex> lk(ln.mu);
+                 ln.cv.wait(lk, [&] { return ln.has_job || ln.quit; });
+                 if (ln.quit) return;
+                 ln.has_job = false;
++                job = std::move(ln.job);
+             }
+             try {
+-                run(ln);
++                run(ln, job.req);
+             } catch (const CudaError& e) {
+                 std::fprintf(stderr, "FAIL lane %d: %s\n", ln.slot, e.what());
+                 std::fflush(stderr);
+@@ -422,8 +424,7 @@ private:
+         }
+     }
+ 
+-    void run(Lane& ln) {
+-        const GenCommand& r = ln.job.req;
++    void run(Lane& ln, const GenCommand& r) {
+         const auto t0 = std::chrono::steady_clock::now();
+         auto t_admit = t0;
+         auto ms_since = [](std::chrono::steady_clock::time_point tp) {
+@@ -486,10 +487,10 @@ private:
+         }
+         const double dec_ms = ms_since(t_admit);
+         std::lock_guard<std::mutex> lk(out_mu_);
++        const char* why = eos ? "stop" : (ln.cancel || !err.empty()) ? "cancel" : "length";   // before the slot is free: the next request clears `cancel`
+         ln.admitting = false;
+-        ln.busy = false;   // before the line that hands the slot back
++        ln.busy = false;   // before the line that hands the slot back; nothing of the lane is read after this
+         if (admitted) {
+-            const char* why = eos ? "stop" : (ln.cancel || !err.empty()) ? "cancel" : "length";
+             std::printf("BDONE %d %d %s %.1f\n", ln.slot, produced, why, dec_ms);
+             std::fprintf(stderr, "[glimmer] lane %d: prompt %zu (%d kept) %.0f ms, wrote %d in %.0f ms, drafts %d/%d, %s\n",
+                          ln.slot, r.ids.size(), stats.cached_tokens, stats.pp_s * 1000.0, produced, dec_ms,

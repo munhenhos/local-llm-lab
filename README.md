@@ -2,7 +2,9 @@
 
 **Also here:** [Mistral 5 Nano on the same eight cards](mistral-5-nano/README.md), and [this patch for Strata v0.2.45](split-v0.2.45/README.md) in six parts.
 
-**New (31 December 2026):** [faster writing](faster-writing/README.md). About 37% faster with one conversation and 173 tokens per second with four at once, with a tree of guesses and cards that get work only when they are free.
+**New (1 January 2027):** [faster reading and writing](faster-writing/README.md), third patch: a 28K prompt is read at 5,472 tokens per second instead of 3,436, and four conversations write 197 tokens per second together. It also fixes a small fault with request slots; for the version on this page the fix is [split/6-slot-reuse.patch](split/6-slot-reuse.patch), to be applied last.
+
+**31 December 2026:** [faster writing](faster-writing/README.md). About 37% faster with one conversation and 173 tokens per second with four at once, with a tree of guesses and cards that get work only when they are free.
 
 A patch against [Strata](https://github.com/Niko1221/Strata) v0.2.44 (engine 0.1.94, server 0.1.96). Strata's Glimmer engine runs on one or two cards; this lets it use up to eight, with `--parallel` conversations sharing the same weights.
 
